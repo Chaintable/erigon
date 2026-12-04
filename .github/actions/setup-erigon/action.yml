@@ -98,7 +98,7 @@ runs:
         echo "GIT_CURL_VERBOSE=1" >> "$GITHUB_ENV"
 
     - name: Checkout code
-      uses: actions/checkout@v6
+      uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       with:
         fetch-depth: 1
         filter: ${{ inputs.filter }}
@@ -192,7 +192,7 @@ runs:
         minor=$(sed -n 's/^go \([0-9]*\.[0-9]*\).*/\1/p' go.mod)
         echo "version=${minor}.x" >> "$GITHUB_OUTPUT"
 
-    - uses: actions/setup-go@v6
+    - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
       with:
         go-version: ${{ steps.goversion.outputs.version }}
         # We have our own caching because we smrt.
