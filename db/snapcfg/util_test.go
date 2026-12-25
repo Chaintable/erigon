@@ -133,6 +133,16 @@ func TestTypedKeepsCaplinTypedEntries(t *testing.T) {
 	require.Equal(t, items, typed.Items)
 }
 
+func TestTypedKeepsRegisteredBlobIndexOnly(t *testing.T) {
+	items := PreverifiedItems{
+		{Name: "v1.1-000000-000050-blocksidecars.idx"},
+		{Name: "v1.1-000000-000050-blocksidecars-extra.idx"},
+	}
+
+	typed := Preverified{Items: items}.Typed(snaptype.CaplinSnapshotTypes)
+	require.Equal(t, PreverifiedItems{{Name: "v1.1-000000-000050-blocksidecars.idx"}}, typed.Items)
+}
+
 func TestNameToParts(t *testing.T) {
 	type args struct {
 		name string
@@ -224,14 +234,78 @@ func TestMergeLimitCaplinTypesSkipPreverifiedScan(t *testing.T) {
 	for _, typ := range append(snaptype.CaplinSnapshotTypes, snaptype.CaplinStateSnapshotTypes...) {
 		e := typ.Enum()
 		require.True(t, snaptype.IsCaplinType(e), typ.Name())
-		require.Equal(t, uint64(snaptype.CaplinMergeLimit), cfg.MergeLimit(e, 0), typ.Name())
-		require.Equal(t, uint64(snaptype.CaplinMergeLimit), cfg.MergeLimit(e, 1_000_000), typ.Name())
+		want := uint64(snaptype.CaplinMergeLimit)
+		if e == snaptype.CaplinEnums.BeaconBlocks {
+			want = snaptype.Erigon2MergeLimit
+		}
+		require.Equal(t, want, cfg.MergeLimit(e, 0), typ.Name())
+		require.Equal(t, want, cfg.MergeLimit(e, 1_000_000), typ.Name())
 	}
 
 	require.Equal(t, uint64(snaptype.Erigon2MergeLimit), cfg.MergeLimit(snaptype.MinCoreEnum, 0),
 		"core types must still resolve through the preverified scan")
 }
 
+func TestTypedDropsNameWithoutExtensionAfterLastSeparator(t *testing.T) {
+	for _, name := range []string{
+		"v1.0-000000-000500-headers",
+		"v1.0-a.b-c-d",
+	} {
+		t.Run(name, func(t *testing.T) {
+			var typed Preverified
+			require.NotPanics(t, func() {
+				typed = Preverified{Items: PreverifiedItems{{Name: name, Hash: "aa"}}}.Typed(nil)
+			})
+			require.Empty(t, typed.Items)
+		})
+	}
+}
+
+func TestMergeLimitSkipsUnregisteredStateType(t *testing.T) {
+	cfg := newCfg("mainnet", Preverified{Items: PreverifiedItems{
+		{Name: "domain/v1.0-caplin.0-32.seg"},
+	}})
+
+	require.NotPanics(t, func() {
+		require.Equal(t, uint64(snaptype.Erigon2MergeLimit), cfg.MergeLimit(snaptype.MinCoreEnum+1, 0))
+	})
+}
+
 func TestSetTomlRejectsMalformedToml(t *testing.T) {
 	require.Error(t, SetToml("mainnet", []byte("<html>not toml</html>"), false))
+}
+
+func TestTypedReportsUnparsableRegisteredTypeNames(t *testing.T) {
+	items := PreverifiedItems{
+		{Name: "v1.1-bad-000050-blobsidecars.seg", Hash: "bad-from"},
+		{Name: "v1.1-00a000-000100-beaconblocks.seg", Hash: "bad-from-digits"},
+		{Name: "v1.1-000000-000100-BEACONBLOCKS.seg", Hash: "upper-case"},
+		{Name: "v1.1-000000-000100-beaconblocks.seg", Hash: "ok"},
+	}
+	kept, drops := Preverified{Items: items}.typed(snaptype.CaplinSnapshotTypes)
+	require.Equal(t, []PreverifiedItem{{Name: "v1.1-000000-000100-beaconblocks.seg", Hash: "ok"}}, kept)
+	require.Equal(t, []string{
+		"v1.1-bad-000050-blobsidecars.seg",
+		"v1.1-00a000-000100-beaconblocks.seg",
+		"v1.1-000000-000100-BEACONBLOCKS.seg",
+	}, drops.unparsableNames)
+}
+
+func TestTypedDropsRootEntryWithInnerExtension(t *testing.T) {
+	names := typedNames(t, PreverifiedItems{
+		{Name: "v1.1-000000-000100-beaconblocks.seg.torrent", Hash: "torrent"},
+		{Name: "v1.1-000000-000100-beaconblocks.seg", Hash: "seg"},
+	})
+	require.Equal(t, []string{"v1.1-000000-000100-beaconblocks.seg"}, names)
+}
+
+func TestTypedCountsUnknownTypeWithRegisteredSuffixAsUnreadable(t *testing.T) {
+	items := PreverifiedItems{
+		{Name: "v1.1-000000-000100-future-beaconblocks.seg", Hash: "unknown"},
+		{Name: "v1.1-000000-000100-BLOCKSIDECARS.idx", Hash: "misspelled"},
+	}
+	kept, drops := Preverified{Items: items}.typed(snaptype.CaplinSnapshotTypes)
+	require.Empty(t, kept)
+	require.Equal(t, 1, drops.unreadable)
+	require.Equal(t, []string{"v1.1-000000-000100-BLOCKSIDECARS.idx"}, drops.unparsableNames)
 }

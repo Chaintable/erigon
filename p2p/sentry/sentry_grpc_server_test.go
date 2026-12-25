@@ -549,8 +549,8 @@ func testForkIDSplit(t *testing.T, protocol uint) {
 		gspecNoFork  = &types.Genesis{Config: configNoFork}
 		gspecProFork = &types.Genesis{Config: configProFork}
 
-		genesisNoFork  = genesiswrite.MustCommitGenesis(gspecNoFork, dbNoFork, datadir.New(t.TempDir()), log.Root())
-		genesisProFork = genesiswrite.MustCommitGenesis(gspecProFork, dbProFork, datadir.New(t.TempDir()), log.Root())
+		genesisNoFork  = genesiswrite.MustCommitGenesis(gspecNoFork, dbNoFork)
+		genesisProFork = genesiswrite.MustCommitGenesis(gspecProFork, dbProFork)
 	)
 
 	var s1, s2 *GrpcServer
@@ -638,7 +638,7 @@ func TestSentryServerImpl_SetStatusInitPanic(t *testing.T) {
 	configNoFork := &chain.Config{HomesteadBlock: common.NewUint64(1), ChainID: uint256.NewInt(1)}
 	dbNoFork := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
 	gspecNoFork := &types.Genesis{Config: configNoFork}
-	genesisNoFork := genesiswrite.MustCommitGenesis(gspecNoFork, dbNoFork, datadir.New(t.TempDir()), log.Root())
+	genesisNoFork := genesiswrite.MustCommitGenesis(gspecNoFork, dbNoFork)
 	ss := &GrpcServer{p2p: &p2p.Config{}}
 
 	_, err := ss.SetStatus(context.Background(), &sentryproto.StatusData{
@@ -887,6 +887,27 @@ func TestRunPeer_NewBlockFloodKicksPeer(t *testing.T) {
 			}
 		})
 	}
+}
+
+// An Erigon peer in fast catch-up announces every 32 blocks, which can exceed the rate.
+func TestRunPeer_BlockRangeUpdateBurstIsDroppedWithoutDisconnect(t *testing.T) {
+	peerInfo, peerID := newTestPeerInfoWithEth(t)
+	rw := NewMockMsgReadWriter()
+	for range 40 {
+		require.NoError(t, rw.WriteMsg(p2p.Msg{
+			Code: eth.BlockRangeUpdateMsg, Size: 1, Payload: bytes.NewReader([]byte{0xc0}),
+		}))
+	}
+	rw.WriteToReadBuffer(rw.ReadAllWritten())
+	forwarded := 0
+	peerErr := runPeer(t.Context(), peerID, p2p.Cap{Name: eth.ProtocolName, Version: direct.ETH69},
+		rw, peerInfo, func(sentryproto.MessageId, [64]byte, []byte) { forwarded++ },
+		func(sentryproto.MessageId) bool { return true }, log.Root())
+	require.NotNil(t, peerErr)
+	require.Equal(t, p2p.PeerErrorMessageReceive, peerErr.Code, "the peer stays until its stream ends")
+	require.ErrorIs(t, peerErr.Err, io.EOF)
+	require.GreaterOrEqual(t, forwarded, blockAnnouncementsBurst)
+	require.Less(t, forwarded, 40)
 }
 
 func newGetBlockHeadersReadWriter(t *testing.T, requests int) *MockMsgReadWriter {
@@ -1248,6 +1269,25 @@ func TestGrpcServer_CloseStopsOwnedServer(t *testing.T) {
 		"GrpcServer.Close (owned server) must close the listener")
 }
 
+func TestGrpcServer_PenalizePeerConcurrentWithStatusUpdate(t *testing.T) {
+	ss := &GrpcServer{statusReady: make(chan struct{})}
+	ss.peers.Store(NewPeerStore())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 100 {
+			ss.statusDataLock.Lock()
+			ss.statusData = &sentryproto.StatusData{NetworkId: 1}
+			ss.statusDataLock.Unlock()
+		}
+	}()
+	for range 100 {
+		_, err := ss.PenalizePeer(context.Background(), &sentryproto.PenalizePeerRequest{PeerId: gointerfaces.ConvertHashToH512([64]byte{1})})
+		require.NoError(t, err)
+	}
+	<-done
+}
+
 // TestGrpcServer_AwaitStatus_ReturnsExistingImmediately covers the fast path
 // where a *usable* statusData (statusUsable: NetworkId != 0 && ForkData != nil)
 // has already been populated by SetStatus.
@@ -1329,7 +1369,7 @@ func TestGrpcServer_SetStatus_NilStatusReadyIsSafe(t *testing.T) {
 	configNoFork := &chain.Config{HomesteadBlock: common.NewUint64(1), ChainID: uint256.NewInt(1)}
 	dbNoFork := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
 	gspecNoFork := &types.Genesis{Config: configNoFork}
-	genesisNoFork := genesiswrite.MustCommitGenesis(gspecNoFork, dbNoFork, datadir.New(t.TempDir()), log.Root())
+	genesisNoFork := genesiswrite.MustCommitGenesis(gspecNoFork, dbNoFork)
 
 	ss := &GrpcServer{} // zero-value statusReady (nil channel)
 	require.NoError(t, ss.SetP2PServer(srv))
@@ -1686,4 +1726,82 @@ func TestPeerInfo_AsyncAfterRemoveReleasesBytes(t *testing.T) {
 		pi.Async(func() {}, 1024, log.New())
 	}
 	require.Eventually(t, func() bool { return pi.queuedBytes.Load() == 0 }, time.Second, 5*time.Millisecond)
+}
+
+func TestRunPeer_InvalidMessageCodeKicksPeer(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		version uint
+		code    uint64
+	}{
+		{name: "unassigned code on eth/68", version: direct.ETH68, code: 0x0b},
+		{name: "NewBlock on eth/69", version: direct.ETH69, code: eth.NewBlockMsg},
+		{name: "NewBlockHashes on eth/69", version: direct.ETH69, code: eth.NewBlockHashesMsg},
+		{name: "NewBlock on eth/71", version: direct.ETH71, code: eth.NewBlockMsg},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			peerInfo, peerID := newTestPeerInfoWithEth(t)
+			rw := NewRLPReadWriter()
+			t.Cleanup(rw.Close)
+
+			sendCh := make(chan struct{}, 1)
+			send := func(msgId sentryproto.MessageId, peerID [64]byte, b []byte) { sendCh <- struct{}{} }
+			hasSubscribers := func(msgId sentryproto.MessageId) bool { return true }
+
+			payload := []byte{0xc0}
+			rw.readCh <- p2p.Msg{
+				Code:    tt.code,
+				Size:    uint32(len(payload)),
+				Payload: io.NopCloser(bytes.NewReader(payload)),
+			}
+
+			peerCap := p2p.Cap{Name: eth.ProtocolName, Version: tt.version}
+			errCh := make(chan *p2p.PeerError, 1)
+			go func() {
+				errCh <- runPeer(t.Context(), peerID, peerCap, rw, peerInfo, send, hasSubscribers, log.Root())
+			}()
+
+			select {
+			case peerErr := <-errCh:
+				require.NotNil(t, peerErr)
+				assert.Equal(t, p2p.PeerErrorInvalidMessage, peerErr.Code)
+			case <-time.After(5 * time.Second):
+				t.Fatal("runPeer did not disconnect the peer")
+			}
+
+			select {
+			case <-sendCh:
+				t.Fatal("message with an invalid code must not be forwarded to subscribers")
+			default:
+			}
+		})
+	}
+}
+
+func TestRunPeer_EveryAssignedCodeIsHandled(t *testing.T) {
+	t.Parallel()
+	for version, codes := range eth.ToProto {
+		for code := range codes {
+			if code == eth.StatusMsg || (version >= direct.ETH69 && (code == eth.NewBlockMsg || code == eth.NewBlockHashesMsg)) {
+				continue
+			}
+			t.Run(fmt.Sprintf("eth%d/0x%02x", version, code), func(t *testing.T) {
+				t.Parallel()
+				peerInfo, peerID := newTestPeerInfoWithEth(t)
+				rw := NewMockMsgReadWriter()
+				require.NoError(t, rw.WriteMsg(p2p.Msg{Code: code, Size: 1, Payload: bytes.NewReader([]byte{0xc0})}))
+				rw.WriteToReadBuffer(rw.ReadAllWritten())
+				peerErr := runPeer(t.Context(), peerID, p2p.Cap{Name: eth.ProtocolName, Version: version}, rw, peerInfo,
+					func(sentryproto.MessageId, [64]byte, []byte) {}, func(sentryproto.MessageId) bool { return false }, log.Root())
+				require.NotNil(t, peerErr)
+				require.Equal(t, p2p.PeerErrorMessageReceive, peerErr.Code, peerErr.Error())
+				require.ErrorIs(t, peerErr.Err, io.EOF)
+			})
+		}
+	}
 }

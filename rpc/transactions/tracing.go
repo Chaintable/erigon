@@ -48,6 +48,10 @@ import (
 	"github.com/erigontech/erigon/rpc/rpchelper"
 )
 
+// ErrTraceTimeout is returned when a transaction trace runs out of time. The transaction may then have run in
+// part only, so its state changes must not be used.
+var ErrTraceTimeout = errors.New("execution timeout")
+
 type BlockGetter interface {
 	// GetBlockByHash retrieves a block from the database by hash, caching it if found.
 	GetBlockByHash(hash common.Hash) (*types.Block, error)
@@ -79,7 +83,6 @@ func ComputeBlockContext(ctx context.Context, engine rules.EngineReader, header 
 		}
 	}
 
-	// Create the parent state database
 	statedb := state.New(reader)
 
 	getHeader := func(hash common.Hash, n uint64) (*types.Header, error) {
@@ -96,7 +99,7 @@ func ComputeBlockContext(ctx context.Context, engine rules.EngineReader, header 
 }
 
 // ComputeTxContext returns the execution environment of a certain transaction.
-func ComputeTxContext(statedb *state.IntraBlockState, engine rules.EngineReader, rules *chain.Rules, signer *types.Signer, block *types.Block, cfg *chain.Config, txIndex int) (protocol.Message, evmtypes.TxContext, error) {
+func ComputeTxContext(statedb *state.IntraBlockState, rules *chain.Rules, signer *types.Signer, block *types.Block, txIndex int) (protocol.Message, evmtypes.TxContext, error) {
 	txn := block.Transactions()[txIndex]
 	statedb.SetTxContext(block.NumberU64(), txIndex)
 	msg, err := txn.AsMessage(*signer, block.BaseFee(), rules)
@@ -125,7 +128,7 @@ func TraceTx(
 	callTimeout time.Duration,
 	precompiles vm.PrecompiledContracts,
 ) (txnGasUsage mdgas.TxnGasUsage, err error) {
-	tracer, streaming, cancel, err := AssembleTracer(ctx, config, txCtx.TxHash, blockNumber, blockHash, txnIndex, stream, callTimeout)
+	tracer, streaming, traceCtx, cancel, err := AssembleTracer(ctx, config, txCtx.TxHash, blockNumber, blockHash, txnIndex, stream, callTimeout)
 	if err != nil {
 		return mdgas.TxnGasUsage{}, err
 	}
@@ -143,13 +146,25 @@ func TraceTx(
 			return result, err
 		}
 		if tracer != nil && tracer.HasTxEndHook() {
-			tracer.EmitTxEnd(&types.Receipt{GasUsed: result.ReceiptGasUsed}, result.TxnGasUsage, nil)
+			tracer.EmitTxEnd(result.ReceiptForTracing(), result.TxnGasUsage, nil)
 		}
 		txnGasUsage = result.TxnGasUsage
 		return result, err
 	}
-	err = ExecuteTraceTx(blockCtx, txCtx, ibs, config, chainConfig, stream, tracer, streaming, precompiles, execCb)
+	err = ExecuteTraceTx(traceCtx, blockCtx, txCtx, ibs, config, chainConfig, stream, tracer, streaming, precompiles, execCb)
 	return txnGasUsage, err
+}
+
+// traceTimeout lets a client lower the server timeout, never raise it.
+func traceTimeout(serverTimeout time.Duration, clientTimeout *string) (time.Duration, error) {
+	if clientTimeout == nil {
+		return serverTimeout, nil
+	}
+	timeout, err := time.ParseDuration(*clientTimeout)
+	if err != nil {
+		return 0, err
+	}
+	return min(timeout, serverTimeout), nil
 }
 
 func AssembleTracer(
@@ -161,18 +176,14 @@ func AssembleTracer(
 	txnIndex int,
 	stream *jsonstream.Stream,
 	callTimeout time.Duration,
-) (*tracers.Tracer, bool, context.CancelFunc, error) {
+) (*tracers.Tracer, bool, context.Context, context.CancelFunc, error) {
 	// Assemble the structured logger or the JavaScript tracer
 	switch {
 	case config != nil && config.Tracer != nil:
 		// Define a meaningful timeout of a single transaction trace
-		timeout := callTimeout
-		if config.Timeout != nil {
-			var err error
-			timeout, err = time.ParseDuration(*config.Timeout)
-			if err != nil {
-				return nil, false, func() {}, err
-			}
+		timeout, err := traceTimeout(callTimeout, config.Timeout)
+		if err != nil {
+			return nil, false, nil, func() {}, err
 		}
 
 		// Construct the JavaScript tracer to execute with
@@ -180,32 +191,38 @@ func AssembleTracer(
 		if config.TracerConfig != nil {
 			cfg = *config.TracerConfig
 		}
-		tracer, err := tracers.New(*config.Tracer, &tracers.Context{TxHash: txHash, TxIndex: txnIndex, BlockHash: blockHash, BlockNumber: blockNumber}, cfg)
+		deadlineCtx, cancel := context.WithTimeout(ctx, timeout)
+		tracer, err := tracers.New(*config.Tracer, &tracers.Context{TxHash: txHash, TxIndex: txnIndex, BlockHash: blockHash, Ctx: deadlineCtx, BlockNumber: blockNumber}, cfg)
 		if err != nil {
-			return nil, false, func() {}, err
+			if deadlineCtx.Err() != nil {
+				err = ErrTraceTimeout
+			}
+			cancel()
+			return nil, false, nil, func() {}, err
 		}
 
 		// Handle timeouts and RPC cancellations
-		deadlineCtx, cancel := context.WithTimeout(ctx, timeout)
 		go func() {
 			<-deadlineCtx.Done()
-			tracer.Stop(errors.New("execution timeout"))
+			tracer.Stop(ErrTraceTimeout)
 		}()
 
-		return tracer, false, cancel, nil
+		return tracer, false, deadlineCtx, cancel, nil
 	case config == nil:
 		ctx, cancel := context.WithTimeout(ctx, callTimeout)
-		return logger.NewJsonStreamLogger(nil, ctx, stream).Tracer(), true, cancel, nil
+		return logger.NewJsonStreamLogger(nil, ctx, stream).Tracer(), true, ctx, cancel, nil
 	default:
 		if config.LogConfig != nil && config.LogConfig.Limit < 0 {
-			return nil, false, func() {}, &rpc.InvalidParamsError{Message: "limit must not be negative"}
+			return nil, false, nil, func() {}, &rpc.InvalidParamsError{Message: "limit must not be negative"}
 		}
 		ctx, cancel := context.WithTimeout(ctx, callTimeout)
-		return logger.NewJsonStreamLogger(config.LogConfig, ctx, stream).Tracer(), true, cancel, nil
+		return logger.NewJsonStreamLogger(config.LogConfig, ctx, stream).Tracer(), true, ctx, cancel, nil
 	}
 }
 
+// ExecuteTraceTx runs the transaction under the tracer AssembleTracer built, until ctx, the context it returned, ends.
 func ExecuteTraceTx(
+	ctx context.Context,
 	blockCtx evmtypes.BlockContext,
 	txCtx evmtypes.TxContext,
 	ibs *state.IntraBlockState,
@@ -220,7 +237,7 @@ func ExecuteTraceTx(
 	// Set the tracer hooks to the intra-block state before execute, so the OnLog hook may be set correctly.
 	ibs.SetHooks(tracer.Hooks)
 	// Run the transaction with tracing enabled.
-	vmConfig := vm.Config{Tracer: tracer.Hooks, NoBaseFee: true}
+	vmConfig := vm.Config{Tracer: tracer.Hooks, NoBaseFee: true, NoBAL: true}
 	evm := vm.NewEVM(vm.ZeroUnpricedBaseFee(blockCtx, txCtx, vmConfig), txCtx, ibs, chainConfig, vmConfig)
 	refunds := true
 	if config != nil && config.NoRefunds != nil && *config.NoRefunds {
@@ -229,8 +246,16 @@ func ExecuteTraceTx(
 	if precompiles != nil {
 		evm.SetPrecompiles(precompiles)
 	}
+	defer context.AfterFunc(ctx, evm.Cancel)()
 
 	result, err := execCb(evm, refunds)
+	// The tracers stop recording once ctx ends, so their output may be cut even if the EVM was not yet stopped.
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		if errors.Is(ctxErr, context.DeadlineExceeded) {
+			return ErrTraceTimeout
+		}
+		return ctxErr
+	}
 	if err != nil {
 		return fmt.Errorf("tracing failed: %w", err)
 	}

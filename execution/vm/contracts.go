@@ -24,6 +24,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"maps"
 	"math/big"
 	"math/bits"
@@ -48,20 +49,29 @@ import (
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/protocol/params"
+	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tracing"
+	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 
 	//lint:ignore SA1019 Needed for precompile
 	"golang.org/x/crypto/ripemd160"
 )
 
-// PrecompiledContract is the basic interface for native Go contracts. The implementation
-// requires a deterministic gas count based on the input size of the Run method of the
-// contract.
+// PrecompiledContract is the input-dependent part of a native Go contract.
+// RequiredGas is charged before Run. State-dependent work belongs to
+// StatefulPrecompiledContract and is performed by RunPrecompiledContract.
 type PrecompiledContract interface {
-	RequiredGas(input []byte) uint64  // RequiredPrice calculates the contract gas use
-	Run(input []byte) ([]byte, error) // Run runs the precompiled contract
+	RequiredGas(input []byte) uint64
+	Run(input []byte) ([]byte, error)
 	Name() string
+}
+
+// StatefulPrecompiledContract adds a state-dependent step after a successful Run.
+// RunState receives Run's output and remaining gas. This step also runs on cache
+// hits; its result must not be cached because the state can change between calls.
+type StatefulPrecompiledContract interface {
+	RunState(ibs *state.IntraBlockState, output []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error)
 }
 
 // PrecompiledContracts contains the precompiled contracts supported at the given fork.
@@ -84,6 +94,7 @@ const (
 	forkCancun
 	forkPrague
 	forkOsaka
+	forkBogota
 	forkTierCount
 )
 
@@ -96,6 +107,8 @@ var forkSets [forkTierCount]mergedPrecompileSet
 
 func forkTierFor(chainRules *chain.Rules) forkTier {
 	switch {
+	case chainRules.IsBogota:
+		return forkBogota
 	case chainRules.IsOsaka:
 		return forkOsaka
 	case chainRules.IsPrague:
@@ -222,6 +235,12 @@ var PrecompiledContractsOsaka = PrecompiledContracts{
 	accounts.InternAddress(common.BytesToAddress([]byte{0x01, 0x00})): &p256Verify{eip7951: true},
 }
 
+var PrecompiledContractsBogota = func() PrecompiledContracts {
+	contracts := maps.Clone(PrecompiledContractsOsaka)
+	contracts[accounts.InternAddress(common.BytesToAddress([]byte{0x01}))] = &ecrecoverAccountCode{}
+	return contracts
+}()
+
 var (
 	PrecompiledAddressesHomestead []accounts.Address
 	PrecompiledAddressesByzantium []accounts.Address
@@ -244,9 +263,15 @@ func init() {
 		forkCancun:    {PrecompiledContractsCancun, &PrecompiledAddressesCancun},
 		forkPrague:    {PrecompiledContractsPrague, &PrecompiledAddressesPrague},
 		forkOsaka:     {PrecompiledContractsOsaka, &PrecompiledAddressesOsaka},
+		forkBogota:    {PrecompiledContractsBogota, nil},
 	} {
+		for address, p := range tierSet.contracts {
+			tierSet.contracts[address] = cachePrecompile(p, forkTier(tier), address.Value())
+		}
 		forkSets[tier] = mergedPrecompileSet{tierSet.contracts, slices.Collect(maps.Keys(tierSet.contracts))}
-		*tierSet.addresses = forkSets[tier].addresses
+		if tierSet.addresses != nil {
+			*tierSet.addresses = forkSets[tier].addresses
+		}
 	}
 }
 
@@ -256,12 +281,11 @@ func ActivePrecompiles(rules *chain.Rules) []accounts.Address {
 	return forkSets[forkTierFor(rules)].addresses
 }
 
-// RunPrecompiledContract runs and evaluates the output of a precompiled contract.
-// It returns
-// - the returned bytes,
-// - the _remaining_ gas,
-// - any error that occurred
-func RunPrecompiledContract(p PrecompiledContract, input []byte, suppliedGas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
+// RunPrecompiledContract charges the input-dependent gas, runs the precompile,
+// then performs its optional state-dependent step. That step requires a non-nil ibs.
+// It returns the output, remaining gas, and any error. Paid charges are deducted
+// even on error; the caller burns any remaining execution gas on exceptional halt.
+func RunPrecompiledContract(p PrecompiledContract, input []byte, suppliedGas mdgas.MdGas, ibs *state.IntraBlockState, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
 	gasCost := p.RequiredGas(input)
 	if suppliedGas.Execution < gasCost {
 		return nil, suppliedGas, ErrOutOfGas
@@ -273,7 +297,13 @@ func RunPrecompiledContract(p PrecompiledContract, input []byte, suppliedGas mdg
 		tracer.EmitGasChange(suppliedGas, remaining, tracing.GasChangeCallPrecompiledContract)
 	}
 	output, err := p.Run(input)
-	return output, remaining, err
+	if err != nil {
+		return output, remaining, err
+	}
+	if stateful, ok := p.(StatefulPrecompiledContract); ok {
+		return stateful.RunState(ibs, output, remaining, tracer)
+	}
+	return output, remaining, nil
 }
 
 // ECRECOVER implemented as a native contract.
@@ -316,6 +346,43 @@ func (c *ecrecover) Run(input []byte) ([]byte, error) {
 
 func (c *ecrecover) Name() string {
 	return "ECREC"
+}
+
+type ecrecoverAccountCode struct {
+	ecrecover
+}
+
+func (*ecrecoverAccountCode) RunState(ibs *state.IntraBlockState, output []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
+	if len(output) == 0 {
+		return nil, gas, nil
+	}
+	signer := accounts.InternAddress(common.BytesToAddress(output))
+	if tracer != nil && tracer.OnAccountAccess != nil {
+		tracer.OnAccountAccess(signer)
+	}
+	accessGas := params.ExtCodeWarmAccessGasEIP8038
+	if !ibs.AddressInAccessList(signer) {
+		accessGas += params.ColdAccountAccessCostEIP8038 - params.WarmStorageReadCostEIP2929
+	}
+	remaining, _, ok := useMdGas(gas, accessGas, mdgas.ExecutionGas, tracer, tracing.GasChangeCallPrecompiledContract)
+	if !ok {
+		return nil, gas, ErrOutOfGas
+	}
+	ibs.AddAddressToAccessList(signer)
+	// Paid reads remain in the block access list when execution reverts.
+	// Account warmth rolls back separately.
+	ibs.MarkAddressAccess(signer, false)
+	if tracer != nil && tracer.OnAccountRead != nil {
+		tracer.OnAccountRead(signer)
+	}
+	code, err := ibs.GetCode(signer)
+	if err != nil {
+		return nil, remaining, fmt.Errorf("%w: %w", ErrIntraBlockStateFailed, err)
+	}
+	if _, delegated := types.ParseDelegation(code); len(code) != 0 && !delegated {
+		return nil, remaining, nil
+	}
+	return output, remaining, nil
 }
 
 // SHA256 implemented as a native contract.
@@ -580,13 +647,14 @@ func (c *bigModExp) Run(input []byte) ([]byte, error) {
 
 	// Allocate the result buffer once, zero-filled.
 	result := make([]byte, modLen)
+	smallExp := len(exp) > 0 && !bitutil.TestBytes(exp[:len(exp)-1])
 	switch {
 	case !bitutil.TestBytes(mod[:len(mod)-1]) && mod[len(mod)-1] <= 1:
 		// Leave the result as zero for mod 0 (undefined) and 1
 	case len(base) > 0 && !bitutil.TestBytes(base[:len(base)-1]) && base[len(base)-1] == 1:
 		// If base == 1 (and mod > 1), then the result is 1
 		result[modLen-1] = 1
-	case modLen > 32 && len(exp) > 0 && !bitutil.TestBytes(exp[:len(exp)-1]):
+	case modLen > 32 && smallExp:
 		// For small exponents (≤255) with large moduli (>256 bits), use Go's math/big
 		// directly. evmone uses Montgomery multiplication whose O(n²) setup (converting
 		// to Montgomery form) doesn't pay off when the exponent only needs a few squarings.
@@ -594,9 +662,9 @@ func (c *bigModExp) Run(input []byte) ([]byte, error) {
 		expBig := new(big.Int).SetBytes(exp)
 		modBig := new(big.Int).SetBytes(mod)
 		baseBig.Exp(baseBig, expBig, modBig).FillBytes(result)
-	case modexpU256Applicable(base, mod):
-		// A fixed-width uint256 square-and-multiply avoids arbitrary-precision
-		// overhead and the cgo boundary.
+	case smallExp && modexpU256Applicable(base, mod):
+		// A fixed-width uint256 square-and-multiply avoids evmone's fixed cost (the cgo
+		// call and the Montgomery conversions) but costs more per exponent bit.
 		modexpU256(result, base, exp, mod)
 	default:
 		evmone.ModExp(result, base, exp, mod)
@@ -1006,15 +1074,18 @@ func (c *bls12381G1MultiExp) Run(input []byte) ([]byte, error) {
 		off := 160 * i
 		t0, t1, t2 := off, off+128, off+160
 		// Decode G1 point
-		p, err := decodePointG1(input[t0:t1])
-		if err != nil {
-			return nil, err
+		if i > 0 && bytes.Equal(input[t0:t1], input[t0-160:t1-160]) {
+			points[i] = points[i-1]
+		} else {
+			p, err := decodePointG1(input[t0:t1])
+			if err != nil {
+				return nil, err
+			}
+			if !p.IsInSubGroup() {
+				return nil, errBLS12381G1PointSubgroup
+			}
+			points[i] = p
 		}
-		// Fast subgroup check
-		if !p.IsInSubGroup() {
-			return nil, errBLS12381G1PointSubgroup
-		}
-		points[i] = p
 		// Decode scalar value
 		scalars[i].SetBytes(input[t1:t2])
 	}
@@ -1114,15 +1185,18 @@ func (c *bls12381G2MultiExp) Run(input []byte) ([]byte, error) {
 		off := 288 * i
 		t0, t1, t2 := off, off+256, off+288
 		// Decode G2 point
-		p, err := decodePointG2(input[t0:t1])
-		if err != nil {
-			return nil, err
+		if i > 0 && bytes.Equal(input[t0:t1], input[t0-288:t1-288]) {
+			points[i] = points[i-1]
+		} else {
+			p, err := decodePointG2(input[t0:t1])
+			if err != nil {
+				return nil, err
+			}
+			if !p.IsInSubGroup() {
+				return nil, errBLS12381G2PointSubgroup
+			}
+			points[i] = p
 		}
-		// Fast subgroup check
-		if !p.IsInSubGroup() {
-			return nil, errBLS12381G2PointSubgroup
-		}
-		points[i] = p
 		// Decode scalar value
 		scalars[i].SetBytes(input[t1:t2])
 	}

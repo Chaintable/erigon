@@ -17,13 +17,12 @@
 package jsonrpc
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"iter"
 	"maps"
-	"math"
 	"reflect"
 	"slices"
 	"strings"
@@ -36,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/db/consensuschain"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/dbservices"
@@ -46,9 +46,11 @@ import (
 	"github.com/erigontech/erigon/db/state/execctx/execctxapi"
 	"github.com/erigontech/erigon/db/state/kvmetrics"
 	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/misc"
+	"github.com/erigontech/erigon/execution/protocol/params"
 	protocolrules "github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
@@ -129,41 +131,67 @@ func (b *SimulatedBlock) UnmarshalJSON(input []byte) error {
 	return nil
 }
 
-// checkOverrideKeys returns an error for a key of the JSON object that does not
-// name a field of t, or that names a field another key already names. Names
-// match case-insensitively, as in encoding/json. Repeated identical keys cannot
-// be seen here; encoding/json keeps the last one.
+// checkOverrideKeys runs checkKeys on the keys of a JSON object.
 func checkOverrideKeys(input json.RawMessage, t reflect.Type, what string) error {
-	var keys map[string]json.RawMessage
-	if err := json.Unmarshal(input, &keys); err != nil || keys == nil {
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(input, &members); err != nil || members == nil {
 		return nil
 	}
-	seen := make(map[int]string)
-	for _, key := range slices.Sorted(maps.Keys(keys)) {
-		field := -1
-		for i := range t.NumField() {
-			f := t.Field(i)
-			name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
-			if !f.IsExported() || name == "-" {
-				continue
-			}
-			if name == "" {
-				name = f.Name
-			}
-			if strings.EqualFold(key, name) {
-				field = i
-				break
-			}
+	return checkKeys(maps.Keys(members), t, what)
+}
+
+// checkKeys returns an error for a key that does not name a field of t, or that
+// names a field another key already names. Names match case-insensitively, as in
+// encoding/json, and fields of embedded structs count as fields of t. The keys
+// come from a decoded object, so only different spellings of a name are rejected:
+// for a key repeated with the same spelling, encoding/json keeps the last value.
+func checkKeys(keys iter.Seq[string], t reflect.Type, what string) error {
+	names := jsonFieldNames(t)
+	seen := make(map[string]string)
+	for _, key := range slices.Sorted(keys) {
+		i := slices.IndexFunc(names, func(name string) bool { return strings.EqualFold(key, name) })
+		if i < 0 {
+			return fmt.Errorf("unknown field %q in %s", truncateKey(key), what)
 		}
-		if field < 0 {
-			return fmt.Errorf("unknown field %q in %s", key, what)
+		if prev, ok := seen[names[i]]; ok {
+			return fmt.Errorf("keys %q and %q in %s name the same field", truncateKey(prev), truncateKey(key), what)
 		}
-		if prev, ok := seen[field]; ok {
-			return fmt.Errorf("keys %q and %q in %s name the same field", prev, key, what)
-		}
-		seen[field] = key
+		seen[names[i]] = key
 	}
 	return nil
+}
+
+func jsonFieldNames(t reflect.Type) []string {
+	var names []string
+	for f := range t.Fields() {
+		name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+		ft := f.Type
+		if ft.Kind() == reflect.Pointer {
+			ft = ft.Elem()
+		}
+		if f.Anonymous && name == "" && ft.Kind() == reflect.Struct {
+			names = append(names, jsonFieldNames(ft)...)
+			continue
+		}
+		if !f.IsExported() || name == "-" {
+			continue
+		}
+		if name == "" {
+			name = f.Name
+		}
+		names = append(names, name)
+	}
+	return names
+}
+
+// truncateKey bounds a client-supplied key quoted in an error, which is sent
+// back in the response.
+func truncateKey(key string) string {
+	const maxKeyLen = 64
+	if len(key) <= maxKeyLen {
+		return key
+	}
+	return key[:maxKeyLen] + "…"
 }
 
 // SimulatedBlockResult represents the result of the simulated calls for a single block (i.e. one SimulatedBlock).
@@ -200,15 +228,12 @@ func (api *APIImpl) SimulateV1(ctx context.Context, req SimulationRequest, block
 		return nil, err
 	}
 
-	blockNumber, blockHash, latest, err := rpchelper.GetCanonicalBlockNumber(ctx, blockParameter, tx, api._blockReader)
+	blockNumber, blockHash, latest, err := rpchelper.ResolveExecutedBlock(ctx, true, blockParameter, tx, api._blockReader)
 	if err != nil {
 		return nil, err
 	}
-	if err := rpchelper.CheckBlockExecuted(tx, blockNumber); err != nil {
-		return nil, err
-	}
 
-	if err := api.checkPruneHistory(ctx, tx, blockNumber); err != nil {
+	if err := api.checkPruneState(ctx, tx, blockNumber); err != nil {
 		return nil, err
 	}
 
@@ -239,15 +264,11 @@ func (api *APIImpl) SimulateV1(ctx context.Context, req SimulationRequest, block
 		return nil, err
 	}
 
-	sharedDomains, err := newSnapshotCommitmentDomains(ctx, tx, api.logger)
+	sharedDomains, err := newSimulationDomains(ctx, tx, api.logger)
 	if err != nil {
 		return nil, err
 	}
 	defer sharedDomains.Close()
-	// Meter this request's state reads under the rpc source (flushed at Close).
-	// SimulateV1 owns this SharedDomains on a single goroutine.
-	sharedDomains.StartRequestMetrics(kvmetrics.SourceRPC)
-	sharedDomains.SetDeferCommitmentUpdates(false)
 
 	// Iterate over each given SimulatedBlock
 	parent := sim.base
@@ -264,6 +285,24 @@ func (api *APIImpl) SimulateV1(ctx context.Context, req SimulationRequest, block
 	}
 
 	return simulatedBlockResults, nil
+}
+
+func newSimulationDomains(ctx context.Context, tx kv.TemporalTx, logger log.Logger) (*execctx.SharedDomains, error) {
+	sharedDomains, err := newSnapshotCommitmentDomains(ctx, tx, logger)
+	if err != nil {
+		return nil, err
+	}
+	// Meter this request's state reads under the rpc source (flushed at Close).
+	// SimulateV1 owns this SharedDomains on a single goroutine.
+	sharedDomains.StartRequestMetrics(kvmetrics.SourceRPC)
+	sharedDomains.SetDeferCommitmentUpdates(false)
+	if inMemStorageWipesSupported(sharedDomains) {
+		if err := sharedDomains.EnableInMemStorageWipes(); err != nil {
+			sharedDomains.Close()
+			return nil, err
+		}
+	}
+	return sharedDomains, nil
 }
 
 func validateSimulationRequest(blocks []SimulatedBlock) error {
@@ -307,8 +346,9 @@ type simulator struct {
 	validation        bool
 	fullTransactions  bool
 	// Without commitment history, each block's root is replayed from the base block, so it needs the keys of all earlier simulated blocks.
-	touchedKeys  keysByAccount
-	sweptStorage map[accounts.Address]struct{}
+	touchedKeys   keysByAccount
+	sweptStorage  map[accounts.Address]struct{}
+	replacedSlots int
 }
 
 func newSimulator(
@@ -325,6 +365,10 @@ func newSimulator(
 	evmCallTimeout time.Duration,
 	commitmentHistory bool,
 ) *simulator {
+	// A zero cap means no cap. Raising it here lets a zero budget mean only that it is used up.
+	if gasCap == 0 {
+		gasCap = math.MaxUint64 / 2
+	}
 	// The gas budget is intentionally shared across all simulated blocks (similar to eth_call's
 	// gas cap). Each call takes its receipt gas off it. Per-block gas limits are enforced
 	// separately via blockContext.GasLimit in sanitizeCall. This prevents DoS by bounding the
@@ -364,6 +408,9 @@ func (s *simulator) sanitizeSimulatedBlocks(blocks []SimulatedBlock) ([]Simulate
 			nextNumber := prevNumber + 1
 			block.BlockOverrides.Number = (*hexutil.U256)(uint256.NewInt(nextNumber))
 		}
+		if !(*uint256.Int)(block.BlockOverrides.Number).IsUint64() {
+			return nil, invalidBlockNumberError(fmt.Sprintf("block number does not fit in 64 bits: %s", (*uint256.Int)(block.BlockOverrides.Number).Dec()))
+		}
 		blockNumber := block.BlockOverrides.Number.Uint64()
 		if blockNumber <= prevNumber {
 			return nil, invalidBlockNumberError(fmt.Sprintf("block numbers must be in order: %d <= %d", blockNumber, prevNumber))
@@ -378,7 +425,10 @@ func (s *simulator) sanitizeSimulatedBlocks(blocks []SimulatedBlock) ([]Simulate
 			// Assign block number to the empty blocks.
 			for i := range gap {
 				n := prevNumber + i + 1
-				t := prevTimestamp + timestampIncrement
+				t, err := nextTimestamp(prevTimestamp)
+				if err != nil {
+					return nil, err
+				}
 				b := SimulatedBlock{
 					BlockOverrides: &ethapi.BlockOverrides{
 						Number: (*hexutil.U256)(uint256.NewInt(n)),
@@ -393,7 +443,10 @@ func (s *simulator) sanitizeSimulatedBlocks(blocks []SimulatedBlock) ([]Simulate
 		prevNumber = blockNumber
 		var timestamp uint64
 		if block.BlockOverrides.Time == nil {
-			timestamp = prevTimestamp + timestampIncrement
+			var err error
+			if timestamp, err = nextTimestamp(prevTimestamp); err != nil {
+				return nil, err
+			}
 			block.BlockOverrides.Time = (*hexutil.Uint64)(&timestamp)
 		} else {
 			timestamp = block.BlockOverrides.Time.Uint64()
@@ -405,6 +458,14 @@ func (s *simulator) sanitizeSimulatedBlocks(blocks []SimulatedBlock) ([]Simulate
 		sanitizedBlocks = append(sanitizedBlocks, block)
 	}
 	return sanitizedBlocks, nil
+}
+
+func nextTimestamp(prev uint64) (uint64, error) {
+	t, overflow := math.SafeAdd(prev, timestampIncrement)
+	if overflow {
+		return 0, invalidBlockTimestampError(fmt.Sprintf("block timestamp overflows after %d", prev))
+	}
+	return t, nil
 }
 
 // makeHeaders makes Header objects with preliminary fields based on simulated blocks. Not all header fields are filled here:
@@ -468,6 +529,10 @@ func (s *simulator) sanitizeCall(
 	gasUsed protocol.GasUsed,
 	globalGasCap uint64,
 ) error {
+	// No transaction type holds both lists, so the block could not record what the call executes.
+	if args.BlobVersionedHashes != nil && args.AuthorizationList != nil {
+		return &rpc.CustomError{Message: "both blobVersionedHashes and authorizationList specified", Code: rpc.ErrCodeInvalidParams}
+	}
 	if args.Nonce == nil {
 		nonce, err := intraBlockState.GetNonce(args.FromOrEmpty())
 		if err != nil {
@@ -476,28 +541,36 @@ func (s *simulator) sanitizeCall(
 		args.Nonce = (*hexutil.Uint64)(&nonce)
 	}
 
-	// Determine the effective per-call gas cap: use globalGasCap if set, otherwise a large safety bound.
-	effectiveCap := globalGasCap
-	if effectiveCap == 0 {
-		effectiveCap = uint64(math.MaxUint64 / 2)
-	}
-
 	isAmsterdam := s.chainConfig.IsAmsterdam(blockContext.Time)
 	blockGas := protocol.NewBlockGasPool(gasLeft(blockContext.GasLimit, gasUsed.BlockExecution),
 		gasLeft(blockContext.GasLimit, gasUsed.BlockState), 0)
 
+	// EIP-7825 caps the gas limit of a transaction from Osaka until Amsterdam. With validation
+	// a call above the cap cannot be included in a block.
+	capped := s.validation && !isAmsterdam && s.chainConfig.IsOsaka(blockContext.Time)
 	if args.Gas == nil {
-		// Default to the largest gas the block can still include, capped by the node's effective gas cap.
-		remaining := min(protocol.MaxInclusionGas(blockGas, isAmsterdam, !s.validation), effectiveCap)
+		// Default to the largest gas the block can still include, capped by the request's gas cap.
+		remaining := min(protocol.MaxInclusionGas(blockGas, isAmsterdam, !s.validation), globalGasCap)
+		if capped {
+			remaining = min(remaining, params.MaxTxnGasLimit)
+		}
 		args.Gas = (*hexutil.Uint64)(&remaining)
-	} else if globalGasCap > 0 && globalGasCap < uint64(*args.Gas) {
-		log.Warn("Caller gas above allowance, capping", "requested", args.Gas, "cap", globalGasCap)
-		args.Gas = (*hexutil.Uint64)(&globalGasCap)
+	} else if capped && uint64(*args.Gas) > params.MaxTxnGasLimit {
+		return &rpc.CustomError{
+			Message: fmt.Sprintf("%v: gas limit %d, cap %d", protocol.ErrGasLimitTooHigh, uint64(*args.Gas), params.MaxTxnGasLimit),
+			Code:    rpc.ErrCodeInvalidParams,
+		}
 	}
 	executionContribution, stateContribution := protocol.InclusionContributions(uint64(*args.Gas), isAmsterdam, !s.validation)
 	if err := protocol.CheckBlockGasInclusion(blockGas, executionContribution, stateContribution, 0); err != nil {
 		return blockGasLimitReachedError(fmt.Sprintf("block gas limit reached: gas %d, execution gas left %d, state gas left %d",
 			uint64(*args.Gas), blockGas.ExecutionGasAvailable(), blockGas.StateGasAvailable()))
+	}
+	// The block admits the gas the call asked for; the request's gas cap only lowers it afterwards,
+	// to zero once the cap is used up (ToMessage reads a zero cap as no cap).
+	if globalGasCap < uint64(*args.Gas) {
+		log.Warn("Caller gas above allowance, capping", "requested", args.Gas, "cap", globalGasCap)
+		args.Gas = (*hexutil.Uint64)(&globalGasCap)
 	}
 
 	if err := ethapi.ChainIDMismatch(args.ChainID, s.chainConfig.ChainID); err != nil {
@@ -513,8 +586,8 @@ func (s *simulator) sanitizeCall(
 		if args.GasPrice == nil && args.MaxFeePerGas == nil && args.MaxPriorityFeePerGas == nil {
 			args.GasPrice = new(hexutil.U256)
 		}
-	} else {
-		// A base fee is provided, requiring 1559-type execution
+	} else if args.GasPrice == nil {
+		// A call with gasPrice stays legacy; zero dynamic fees would conflict with it.
 		if args.MaxFeePerGas == nil {
 			args.MaxFeePerGas = new(hexutil.U256)
 		}
@@ -608,17 +681,6 @@ func (w diffTrackingWriter) CreateContract(address accounts.Address) error {
 	return nil
 }
 
-func (w diffTrackingWriter) trackWrites(writes *state.WriteSet) {
-	for h := range writes.AllHeaders() {
-		if _, ok := w.touchedKeys[h.Address]; !ok {
-			w.touchedKeys[h.Address] = storageKeys{}
-		}
-		if h.Path == state.StoragePath {
-			w.touchedKeys[h.Address] = append(w.touchedKeys[h.Address], h.Key)
-		}
-	}
-}
-
 // simOverrideReader serves overridden accounts from a separate state that holds the
 // overrides, so a versioned state sees them as pre-state: the version map cannot hold
 // writes below the system-call index, and versioned reads skip cached state objects.
@@ -630,26 +692,76 @@ type simOverrideReader struct {
 
 var _ state.StateReader = (*simOverrideReader)(nil)
 
-func commitSimOverrides(stateOverrides *ethapi.StateOverrides, base state.StateReader, precompiles vm.PrecompiledContracts, rules *chain.Rules, stateWriter state.StateWriter) (*simOverrideReader, error) {
-	overrides := state.New(base)
-	if err := stateOverrides.Override(overrides, precompiles, rules); err != nil {
-		overrides.Close()
-		return nil, err
-	}
-	overridden := make(map[accounts.Address]struct{}, len(*stateOverrides))
-	for addr := range *stateOverrides {
-		overridden[addr] = struct{}{}
-	}
-	dirty := overrides.ExtractAndClearDirty()
+// maxSimReplacedSlots bounds the "state" overrides of one request: replacing an account's storage loads all its stored slots into memory.
+const maxSimReplacedSlots = 100_000
+
+func (s *simulator) checkStorageReplacements(ctx context.Context, stateOverrides *ethapi.StateOverrides, sd *execctx.SharedDomains, tx kv.TemporalTx, latest bool, firstMinTxNum uint64, limit int) error {
 	for addr, account := range *stateOverrides {
-		// An empty storage replacement journals nothing, but must still clear the stored slots.
-		if account.State != nil {
-			dirty[addr] = struct{}{}
+		if account.State == nil {
+			continue
+		}
+		addrValue := addr.Value()
+		budget := limit - s.replacedSlots
+		replaced := make(map[string]struct{})
+		add := func(key []byte) bool {
+			replaced[string(key)] = struct{}{}
+			return len(replaced) <= budget
+		}
+		if err := sd.IteratePrefix(kv.StorageDomain, addrValue[:], tx, func(k, _ []byte) (bool, error) {
+			return add(k), ctx.Err()
+		}); err != nil {
+			return err
+		}
+		if _, swept := s.sweptStorage[addr]; !latest && !swept && len(replaced) <= budget {
+			if err := visitStorageSlotsAsOf(ctx, tx, addrValue[:], firstMinTxNum, add); err != nil {
+				return err
+			}
+		}
+		if len(replaced) > budget {
+			return clientLimitExceededError(fmt.Sprintf("state overrides replace more than %d storage slots", limit))
+		}
+		s.replacedSlots += len(replaced)
+	}
+	return nil
+}
+
+func visitStorageSlotsAsOf(ctx context.Context, tx kv.TemporalTx, prefix []byte, txNum uint64, visit func(key []byte) bool) error {
+	to, _ := kv.NextSubtree(prefix)
+	it, err := tx.RangeAsOf(kv.StorageDomain, prefix, to, txNum, order.Asc, kv.Unlim)
+	if err != nil {
+		return err
+	}
+	defer it.Close()
+	for it.HasNext() {
+		k, enc, err := it.Next()
+		if err != nil {
+			return err
+		}
+		if len(enc) > 0 && !visit(k) {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 	}
-	if err := overrides.CommitOverrideDirtyAccounts(rules, stateWriter, dirty); err != nil {
+	return nil
+}
+
+func commitSimOverrides(stateOverrides *ethapi.StateOverrides, base state.StateReader, precompiles vm.PrecompiledContracts, rules *chain.Rules, stateWriter state.StateWriter) (*simOverrideReader, error) {
+	overridden := make(map[accounts.Address]struct{}, len(*stateOverrides))
+	for addr, account := range *stateOverrides {
+		overridden[addr] = struct{}{}
+		// The version map hides the replaced storage from this block only; the writer must drop the stored slots.
+		if account.State != nil {
+			if err := stateWriter.CreateContract(addr); err != nil {
+				return nil, err
+			}
+		}
+	}
+	overrides := state.NewVersionedBlock(base)
+	if err := stateOverrides.OverrideTo(overrides, precompiles, rules, stateWriter); err != nil {
 		overrides.Close()
-		return nil, fmt.Errorf("committing override accounts: %w", err)
+		return nil, err
 	}
 	return &simOverrideReader{StateReader: base, overrides: overrides, overridden: overridden}, nil
 }
@@ -761,81 +873,51 @@ func (s *simulator) simulateBlock(
 	// Determine the active precompiled contracts for this block.
 	activePrecompiles := vm.ActivePrecompiledContracts(rules)
 
-	balMode := s.chainConfig.IsEIPEnabled(7928, header.Time)
-	// A BAL block resolves its writes against head: state overrides go through the state writer below,
-	// BAL tx writes go to sharedDomains past it.
-	writesThroughView := !latest && !balMode
-	putDel := sharedDomains.AsPutDel(tx)
-	if writesThroughView {
-		putDel = &historicalPutDel{TemporalPutDel: putDel, view: newSimulationIntraBlockStateReader(tx, sharedDomains, firstMinTxNum), touched: s.touchedKeys, sweptStorage: s.sweptStorage}
+	putDel := &simulationPutDel{
+		TemporalPutDel: sharedDomains.AsPutDel(tx),
+		view:           newSimulationIntraBlockStateReader(tx, sharedDomains, firstMinTxNum),
+		latest:         latest,
+		touched:        s.touchedKeys,
+		sweptStorage:   s.sweptStorage,
 	}
 	stateWriter := newDiffTrackingWriter(putDel, minTxNum, s.touchedKeys)
+	balMode := s.chainConfig.IsEIPEnabled(7928, header.Time)
 
 	// Override the state before block execution.
-	stateOverrides := bsc.StateOverrides
-	var overrideDirtyAccounts map[accounts.Address]struct{}
-	var intraBlockState *state.IntraBlockState
-	if balMode {
-		if stateOverrides != nil {
-			overrideReader, err := commitSimOverrides(stateOverrides, stateReader, activePrecompiles, rules, stateWriter)
-			if err != nil {
-				return nil, nil, err
-			}
-			defer overrideReader.Close()
-			stateReader = overrideReader
+	if bsc.StateOverrides != nil {
+		if err := s.checkStorageReplacements(ctx, bsc.StateOverrides, sharedDomains, tx, latest, firstMinTxNum, maxSimReplacedSlots); err != nil {
+			return nil, nil, err
 		}
-		intraBlockState = state.New(stateReader)
-		intraBlockState.SetVersionMap(state.NewVersionMap(nil))
-		intraBlockState.SetForkRules(rules)
-		intraBlockState.SetTxContext(blockNumber, -1)
-	} else {
-		intraBlockState = state.New(stateReader)
-		if stateOverrides != nil {
-			if err := stateOverrides.Override(intraBlockState, activePrecompiles, rules); err != nil {
-				intraBlockState.Close()
-				return nil, nil, err
-			}
-			// Snapshot and clear dirty set so CommitBlock won't apply EIP-161 to
-			// override-only accounts (they were not "touched" by any transaction).
-			overrideDirtyAccounts = intraBlockState.ExtractAndClearDirty()
-			for addr, account := range *stateOverrides {
-				// An empty storage replacement journals nothing, but must still clear the stored slots.
-				if account.State != nil {
-					overrideDirtyAccounts[addr] = struct{}{}
-				}
-			}
+		overrideReader, err := commitSimOverrides(bsc.StateOverrides, stateReader, activePrecompiles, rules, stateWriter)
+		if err != nil {
+			return nil, nil, err
 		}
+		defer overrideReader.Close()
+		stateReader = overrideReader
 	}
+	intraBlockState := state.NewVersionedBlock(stateReader)
 	defer intraBlockState.Close()
+	intraBlockState.SetTxContext(blockNumber, -1)
 
 	var balIO *state.VersionedIO
-	recordPhase := func() error { return nil }
 	if balMode {
 		balIO = &state.VersionedIO{}
-		committedStorageKeys := state.CommittedStorageKeysFn(sharedDomains, tx)
-		emptyRemoval := blockNumber != 0 && s.chainConfig.IsEIP161Enabled(blockNumber)
-		recordPhase = func() error {
-			writes := intraBlockState.FinalizedWrites(rules)
-			intraBlockState.MergeTxIOInto(balIO, writes)
-			intraBlockState.FlushWritesToVersionMap(writes)
-			normalized, err := writes.Normalize(intraBlockState.VersionMap(), intraBlockState.TxnIndex(), 0, stateReader, committedStorageKeys, emptyRemoval, s.chainConfig.Aura != nil, rules.IsAmsterdam)
-			if err != nil {
-				return fmt.Errorf("normalize simulated writes: %w", err)
-			}
-			// A touched empty account produces no write of its own, so the EIP-161 removal that
-			// Normalize derives must reach the version map before the next call reads it.
-			for addr, removal := range normalized.SelfDestructs() {
-				if raw, ok := writes.GetSelfDestruct(addr); removal.Val && (!ok || !raw.Val) {
-					intraBlockState.VersionMap().WriteSelfDestruct(addr, removal.Version, true, true)
-				}
-			}
-			stateWriter.trackWrites(normalized)
-			if err := normalized.Apply(sharedDomains, tx, blockNumber, minTxNum, nil, rules, nil, false); err != nil {
-				return fmt.Errorf("apply simulated writes: %w", err)
-			}
-			intraBlockState.ResetVersionedIO()
-			return nil
+	}
+	recordPhase := func() error {
+		// The finalized writes carry the EIP-161 removals, so the next call reads them from the version map.
+		writes, err := intraBlockState.FinalizedWrites(rules)
+		if err != nil {
+			return err
 		}
+		if balMode {
+			intraBlockState.MergeTxIOInto(balIO, writes)
+		}
+		intraBlockState.FlushWritesToVersionMap(writes)
+		if err := intraBlockState.WriteFlushedTo(writes, stateWriter); err != nil {
+			return fmt.Errorf("apply simulated writes: %w", err)
+		}
+		intraBlockState.ResetIO()
+		return nil
 	}
 
 	vmConfig := vm.Config{NoBaseFee: !s.validation}
@@ -850,26 +932,25 @@ func (s *simulator) simulateBlock(
 	if !ok {
 		return nil, nil, errors.New("rules engine reader does not support full rules.Engine")
 	}
-	systemCallCustom := func(contract accounts.Address, data []byte, ibs *state.IntraBlockState, header *types.Header, constCall bool) ([]byte, error) {
-		return protocol.SysCallContract(contract, data, s.chainConfig, ibs, header, engine, constCall, vmConfig)
+	systemCallCustom := func(contract accounts.Address, data []byte, ibs *state.IntraBlockState, callHeader *types.Header, constCall bool) ([]byte, error) {
+		callCtx := protocol.NewEVMBlockContext(callHeader, blockCtx.GetHash, engine, accounts.NilAddress, s.chainConfig)
+		return protocol.SysCallContractWithBlockContext(contract, data, s.chainConfig, ibs, callCtx, constCall, vmConfig)
 	}
-	chainReader := consensuschain.NewReader(s.chainConfig, tx, s.blockReader, s.logger)
+	chainReader := &simulatedChainReader{
+		Reader: consensuschain.NewReader(s.chainConfig, tx, s.blockReader, s.logger),
+		parent: parent,
+	}
 	err = engine.Initialize(s.chainConfig, chainReader, header, intraBlockState, systemCallCustom, s.logger, vmConfig.Tracer)
 	if err != nil {
 		return nil, nil, err
 	}
-	err = intraBlockState.FinalizeTx(rules, state.NewNoopWriter())
-	if err != nil {
-		return nil, nil, err
-	}
+	// Logs of the pre-execution system calls are not returned and must not take a log index.
+	intraBlockState.ResetLogs()
+	intraBlockState.EndTransaction()
 	if err := recordPhase(); err != nil {
 		return nil, nil, err
 	}
 
-	callWriter := state.StateWriter(stateWriter)
-	if balMode {
-		callWriter = state.NewNoopWriter()
-	}
 	callResults := make([]ethapi.CallResult, 0, len(bsc.Calls))
 	for callIndex := range bsc.Calls {
 		call := &bsc.Calls[callIndex]
@@ -881,10 +962,7 @@ func (s *simulator) simulateBlock(
 		txnList = append(txnList, txn)
 		receiptList = append(receiptList, receipt)
 		callResults = append(callResults, *callResult)
-		err = intraBlockState.FinalizeTx(rules, callWriter)
-		if err != nil {
-			return nil, nil, err
-		}
+		intraBlockState.EndTransaction()
 		if err := recordPhase(); err != nil {
 			return nil, nil, err
 		}
@@ -904,9 +982,9 @@ func (s *simulator) simulateBlock(
 	systemCall := func(contract accounts.Address, data []byte) ([]byte, error) {
 		return systemCallCustom(contract, data, intraBlockState, header, false)
 	}
+	intraBlockState.SetTxContext(blockNumber, len(bsc.Calls))
+	intraBlockState.ResetIO()
 	if balMode {
-		intraBlockState.SetTxContext(blockNumber, len(bsc.Calls))
-		intraBlockState.ResetVersionedIO()
 		// Withdrawal recipients left absent still belong in the BAL as accessed.
 		intraBlockState.StartAccessRecording()
 	}
@@ -916,26 +994,16 @@ func (s *simulator) simulateBlock(
 		return nil, nil, err
 	}
 
+	if err := recordPhase(); err != nil {
+		return nil, nil, err
+	}
 	if balMode {
-		if err := recordPhase(); err != nil {
-			return nil, nil, err
-		}
 		// FinalizeAndAssemble copied the header, so the hash must go on the block's own header.
 		balHash := balIO.AsBlockAccessList().Hash()
 		block.HeaderNoCopy().BlockAccessListHash = &balHash
-	} else {
-		if err := intraBlockState.CommitBlock(rules, stateWriter); err != nil {
-			return nil, nil, fmt.Errorf("call to CommitBlock to stateWriter: %w", err)
-		}
-		// Write override-only accounts that CommitBlock skipped (EIP-161 disabled for these).
-		if len(overrideDirtyAccounts) > 0 {
-			if err := intraBlockState.CommitOverrideDirtyAccounts(rules, stateWriter, overrideDirtyAccounts); err != nil {
-				return nil, nil, fmt.Errorf("committing override accounts: %w", err)
-			}
-		}
 	}
 
-	if err := s.computeSimulatedStateRoot(ctx, tx, sharedDomains, bsc, block, minTxNum, firstMinTxNum, stateWriter.touchedKeys, ancestors, latest, writesThroughView); err != nil {
+	if err := s.computeSimulatedStateRoot(ctx, tx, sharedDomains, bsc, block, minTxNum, firstMinTxNum, stateWriter.touchedKeys, ancestors, latest); err != nil {
 		return nil, nil, err
 	}
 
@@ -979,12 +1047,21 @@ func (s *simulator) newStateReaderForBlock(
 		return state.NewReaderV3(sharedDomains.AsStateGetter(tx, execctxapi.StateGetterOptions{})), minTxNum, firstMinTxNum, nil
 	}
 
-	if minTxNum < state.StateHistoryStartTxNum(tx) {
+	minHistoryTxNum, err := state.StateHistoryStartTxNum(tx)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	if minTxNum < minHistoryTxNum {
 		return nil, 0, 0, fmt.Errorf("%w: min tx: %d", state.ErrPruned, minTxNum)
 	}
-	commitmentStartingTxNum := tx.Debug().HistoryStartFrom(kv.CommitmentDomain)
-	if s.commitmentHistory && minTxNum < commitmentStartingTxNum {
-		return nil, 0, 0, fmt.Errorf("%w: min commitment: %d, min tx: %d", state.ErrPruned, commitmentStartingTxNum, minTxNum)
+	if s.commitmentHistory {
+		commitmentStartingTxNum, err := tx.Debug().HistoryStartFrom(kv.CommitmentDomain)
+		if err != nil {
+			return nil, 0, 0, err
+		}
+		if minTxNum < commitmentStartingTxNum {
+			return nil, 0, 0, fmt.Errorf("%w: min commitment: %d, min tx: %d", state.ErrPruned, commitmentStartingTxNum, minTxNum)
+		}
 	}
 
 	if len(ancestors) > 0 {
@@ -1006,7 +1083,6 @@ func (s *simulator) computeSimulatedStateRoot(
 	touchedKeys keysByAccount,
 	ancestors []*types.Header,
 	latest bool,
-	writesThroughView bool,
 ) error {
 	if latest || s.commitmentHistory {
 		commitTxNum := minTxNum
@@ -1045,7 +1121,7 @@ func (s *simulator) computeSimulatedStateRoot(
 	// No commitment history: compute from state history if blocks are not frozen, otherwise leave root as zero.
 	if frozen, observed := s.blockReader.FrozenBlocksObserved(); observed && frozen == 0 {
 		txNum := minTxNum + 1 + uint64(len(bsc.Calls))
-		stateRoot, err := s.computeCommitmentFromStateHistory(ctx, tx, sharedDomains, touchedKeys, s.base.Number.Uint64(), block.NumberU64(), txNum, firstMinTxNum, writesThroughView)
+		stateRoot, err := s.computeCommitmentFromStateHistory(ctx, tx, sharedDomains, touchedKeys, s.base.Number.Uint64(), block.NumberU64(), txNum, firstMinTxNum)
 		if err != nil {
 			return err
 		}
@@ -1071,10 +1147,6 @@ func (s *simulator) simulateCall(
 	_, storeEVM, cleanup := setupEVMTimeout(ctx, s.evmCallTimeout)
 	defer cleanup()
 
-	// A zero budget would read as no cap below.
-	if s.gasBudget == 0 {
-		return nil, nil, nil, txValidationError(protocol.ErrGasLimitReached)
-	}
 	globalGasCap := s.gasBudget
 	// sanitizeCall fills zero dynamic fees when the block has a base fee, even one overridden
 	// before London; only the fields the caller named make a dynamic fee call.
@@ -1103,7 +1175,7 @@ func (s *simulator) simulateCall(
 		return nil, nil, nil, err
 	}
 	msg.SetDynamicFeeArgs(dynamicFeeArgs)
-	msg.SetCheckGas(false) // EIP-7825 gas cap does not apply to simulated calls (matches Geth SkipTransactionChecks)
+	msg.SetCheckGas(false) // sanitizeCall applies the EIP-7825 gas cap when validation is on
 	msg.SetCheckNonce(s.validation)
 	// Without validation the whole gas limit is available for execution, like eth_call.
 	msg.SetSkipExecutionGasCap(!s.validation)
@@ -1137,7 +1209,7 @@ func (s *simulator) simulateCall(
 	}
 	gasUsed.AddResult(result)
 	s.gasBudget -= result.ReceiptGasUsed
-	receipt := protocol.MakeReceipt(&header.Number, common.Hash{}, msg, txn, gasUsed.Receipt, result, intraBlockState, evm)
+	receipt := protocol.MakeReceipt(&header.Number, common.Hash{}, txn, gasUsed.Receipt, result, intraBlockState, evm)
 	gasUsed.Blob += receipt.BlobGasUsed
 
 	var logs []*types.Log
@@ -1181,6 +1253,20 @@ func (s *simulator) simulateCall(
 		txn.SetSender(accounts.InternAddress(*call.From))
 	}
 	return &callResult, txn, receipt, nil
+}
+
+// simulatedChainReader lets block initialization read the timestamp of a parent
+// built earlier in the same simulation, even when it exists only in memory.
+type simulatedChainReader struct {
+	*consensuschain.Reader
+	parent *types.Header
+}
+
+func (s *simulatedChainReader) GetHeader(hash common.Hash, number uint64) *types.Header {
+	if parent := matchingParent(s.parent, hash, number); parent != nil {
+		return parent
+	}
+	return s.Reader.GetHeader(hash, number)
 }
 
 type simulatedCanonicalReader struct {
@@ -1249,7 +1335,7 @@ func txValidationError(err error) error {
 		return &rpc.CustomError{Message: err.Error(), Code: rpc.ErrCodeInsufficientFunds}
 	case errors.Is(err, protocol.ErrIntrinsicGas):
 		return &rpc.CustomError{Message: err.Error(), Code: rpc.ErrCodeIntrinsicGas}
-	case errors.Is(err, protocol.ErrMaxInitCodeSizeExceeded):
+	case errors.Is(err, vm.ErrMaxInitCodeSizeExceeded):
 		return &rpc.CustomError{Message: err.Error(), Code: rpc.ErrCodeMaxInitCodeSizeExceeded}
 	}
 	return &rpc.CustomError{
@@ -1286,7 +1372,8 @@ func clientLimitExceededError(message string) error {
 // Read routing:
 //   - sd.GetMemBatch() hit (any domain): post-simulation value from previous or current block.
 //   - CommitmentDomain miss: GetAsOf at commitmentAsOfTxNum = base-parent commitment.
-//   - Other domains miss: GetAsOf at plainStateAsOfTxNum = base-parent account state.
+//   - Storage miss of a swept account: removed.
+//   - Other misses: GetAsOf at plainStateAsOfTxNum = base-parent account state.
 type simulationStateReader struct {
 	sd                  *execctx.SharedDomains
 	roTx                kv.TemporalTx
@@ -1303,6 +1390,9 @@ func (r *simulationStateReader) Read(d kv.Domain, plainKey []byte, stepSize uint
 		return v, s, nil
 	}
 	asOf := r.plainStateAsOfTxNum
+	if d == kv.StorageDomain && r.sd.StorageWiped(plainKey) {
+		return nil, kv.Step(asOf / stepSize), nil
+	}
 	if d == kv.CommitmentDomain {
 		asOf = r.commitmentAsOfTxNum
 	}
@@ -1338,8 +1428,8 @@ func newHistoryCommitmentOnlyReader(roTx kv.TemporalTx, sd *execctx.SharedDomain
 // sees the correct simulated state from block N.
 //
 // Read routing:
-//   - sharedDomains.GetMemBatch().GetLatest(domain, key) hit: return the simulated value.
-//   - miss: GetAsOf at firstMinTxNum (canonical state at the start of the first simulated block).
+//   - sharedDomains.GetLatestFromMemory(domain, key) hit: return the simulated value, empty for a slot wiped in memory.
+//   - other misses: GetAsOf at firstMinTxNum (canonical state at the start of the first simulated block).
 type simulationIntraBlockStateReader struct {
 	sd            *execctx.SharedDomains
 	roTx          kv.TemporalTx
@@ -1358,43 +1448,39 @@ func newSimulationIntraBlockStateReader(roTx kv.TemporalTx, sd *execctx.SharedDo
 	}
 }
 
-// historicalPutDel writes a simulation on a historical block. SharedDomains resolves the previous
-// value of a write from the head state, so a write equal to head is dropped and a delete of a key
-// gone at head writes no tombstone: in both cases the next simulated block reads the base value.
-// It resolves the previous value from the simulation's own view instead.
-type historicalPutDel struct {
+// simulationPutDel writes a simulation. Once a removal swept an account's storage, its slots read as removed unless
+// the simulation wrote them later.
+// On a historical base, SharedDomains resolves the previous value of a write from the head state, so a write equal
+// to head is dropped and a delete of a key gone at head writes no tombstone: in both cases the next simulated block
+// reads the base value. It resolves the previous value from the simulation's own view instead.
+type simulationPutDel struct {
 	kv.TemporalPutDel
 	view         *simulationIntraBlockStateReader
+	latest       bool
 	touched      keysByAccount
 	sweptStorage map[accounts.Address]struct{}
 }
 
-func (p *historicalPutDel) prev(domain kv.Domain, k, v, prevVal []byte) ([]byte, error) {
-	if prevVal != nil {
+func (p *simulationPutDel) prev(domain kv.Domain, k, prevVal []byte) ([]byte, error) {
+	if prevVal != nil || p.latest {
 		return prevVal, nil
 	}
 	enc, err := p.view.getEncoded(domain, k)
-	if err != nil {
-		return nil, err
-	}
-	if bytes.Equal(enc, v) {
-		return nil, nil // equal to the view: SharedDomains keeps it unless it equals head, which a BAL block's root reads
-	}
 	if enc == nil {
 		enc = []byte{} // absent: a nil prevVal would make SharedDomains read head state
 	}
-	return enc, nil
+	return enc, err
 }
 
-func (p *historicalPutDel) DomainPut(domain kv.Domain, k, v []byte, txNum uint64, prevVal []byte) error {
-	prevVal, err := p.prev(domain, k, v, prevVal)
+func (p *simulationPutDel) DomainPut(domain kv.Domain, k, v []byte, txNum uint64, prevVal []byte) error {
+	prevVal, err := p.prev(domain, k, prevVal)
 	if err != nil {
 		return err
 	}
 	return p.TemporalPutDel.DomainPut(domain, k, v, txNum, prevVal)
 }
 
-func (p *historicalPutDel) DomainDel(domain kv.Domain, k []byte, txNum uint64, prevVal []byte) error {
+func (p *simulationPutDel) DomainDel(domain kv.Domain, k []byte, txNum uint64, prevVal []byte) error {
 	if domain == kv.AccountsDomain {
 		if err := p.DomainDel(kv.CodeDomain, k, txNum, nil); err != nil {
 			return err
@@ -1403,24 +1489,30 @@ func (p *historicalPutDel) DomainDel(domain kv.Domain, k []byte, txNum uint64, p
 			return err
 		}
 	}
-	prevVal, err := p.prev(domain, k, nil, prevVal)
+	prevVal, err := p.prev(domain, k, prevVal)
 	if err != nil {
 		return err
+	}
+	if domain == kv.AccountsDomain {
+		// The code and storage are removed above. SharedDomains would walk the stored slots again.
+		return p.view.sd.DeleteAccountNoCascade(p.view.roTx, k, txNum, prevVal)
 	}
 	return p.TemporalPutDel.DomainDel(domain, k, txNum, prevVal)
 }
 
-// DomainDelPrefix also deletes the base block's slots: SharedDomains walks head storage only.
-func (p *historicalPutDel) DomainDelPrefix(domain kv.Domain, prefix []byte, txNum uint64) error {
-	if err := p.TemporalPutDel.DomainDelPrefix(domain, prefix, txNum); err != nil {
-		return err
-	}
+// DomainDelPrefix removes all of an account's storage. With commitment v3 SharedDomains wipes it in memory, see
+// EnableInMemStorageWipes. The legacy trie needs a tombstone
+// for each stored slot, and on a historical base also for the base block's slots: SharedDomains walks head storage only.
+func (p *simulationPutDel) DomainDelPrefix(domain kv.Domain, prefix []byte, txNum uint64) error {
 	if domain != kv.StorageDomain {
-		return nil
+		return p.TemporalPutDel.DomainDelPrefix(domain, prefix, txNum)
 	}
 	address := accounts.InternAddress(common.BytesToAddress(prefix))
 	_, swept := p.sweptStorage[address]
 	p.sweptStorage[address] = struct{}{}
+	if err := p.TemporalPutDel.DomainDelPrefix(domain, prefix, txNum); err != nil || p.latest || inMemStorageWipesSupported(p.view.sd) {
+		return err
+	}
 	to, _ := kv.NextSubtree(prefix)
 	it, err := p.view.roTx.RangeAsOf(kv.StorageDomain, prefix, to, p.view.firstMinTxNum, order.Asc, kv.Unlim)
 	if err != nil {
@@ -1447,9 +1539,15 @@ func (p *historicalPutDel) DomainDelPrefix(domain kv.Domain, prefix []byte, txNu
 	return nil
 }
 
+// inMemStorageWipesSupported reports whether sd's commitment drops a removed storage subtree at once. Only commitment v3
+// collects the updates that carry this flag.
+func inMemStorageWipesSupported(sd *execctx.SharedDomains) bool {
+	return sd.GetCommitmentContext().GetUpdates().Mode() == commitment.ModeCollect
+}
+
 // getEncoded returns the encoded value for a domain key: checks mem batch first, then falls back to GetAsOf.
 func (r *simulationIntraBlockStateReader) getEncoded(domain kv.Domain, key []byte) ([]byte, error) {
-	enc, _, ok := r.sd.GetMemBatch().GetLatest(domain, key)
+	enc, _, ok := r.sd.GetLatestFromMemory(domain, key)
 	if ok {
 		return enc, nil
 	}
@@ -1523,21 +1621,16 @@ func (r *simulationIntraBlockStateReader) SetTrace(_ bool, _ string) {}
 func (r *simulationIntraBlockStateReader) Trace() bool               { return false }
 func (r *simulationIntraBlockStateReader) TracePrefix() string       { return "" }
 
-func newSimulateStateReader(ttx, tx kv.TemporalTx, tsd, sd *execctx.SharedDomains, firstMinTxNum uint64, writesThroughView bool) commitmentdb.StateReader {
-	var plainState commitmentdb.StateReader = commitmentdb.NewLatestStateReader(tx, sd, commitmentdb.LatestStateReaderOptions{})
-	if writesThroughView {
-		plainState = newHistoryCommitmentOnlyReader(tx, sd, firstMinTxNum+1, firstMinTxNum)
-	}
+func newSimulateStateReader(ttx, tx kv.TemporalTx, tsd, sd *execctx.SharedDomains, firstMinTxNum uint64) commitmentdb.StateReader {
 	// Commitment is read from the temporary SharedDomains, account/storage/code values from the simulation's view.
 	// We use CommitmentReplayStateReader (not a plain SplitStateReader) so that Clone() only propagates the new tx to
 	// the commitment (temp DB) reader, keeping the plain state (main DB) reader pointing at the original outer-DB tx.
 	// This is critical: accounts whose data didn't change during simulation are not written to sd.mem, so when the trie
-	// reads them it must fall back to the original tx (the base block state, or head for a BAL block), not to the
-	// empty temp DB (via ttx).
+	// reads them it must fall back to the base block state (via the original tx), not to the empty temp DB (via ttx).
 	return &commitmentdb.CommitmentReplayStateReader{
 		SplitStateReader: commitmentdb.NewCommitmentSplitStateReader(
 			commitmentdb.NewLatestStateReader(ttx, tsd, commitmentdb.LatestStateReaderOptions{}),
-			plainState,
+			newHistoryCommitmentOnlyReader(tx, sd, firstMinTxNum+1, firstMinTxNum),
 			false,
 		),
 	}
@@ -1553,27 +1646,37 @@ func (s *simulator) computeCommitmentFromStateHistory(
 	simBlockNum uint64,
 	simMaxTxNum uint64,
 	firstMinTxNum uint64,
-	writesThroughView bool,
 ) ([]byte, error) {
 	replay := rpchelper.NewCommitmentReplay(s.dirs, s.txNumReader, s.logger)
 	// For computing the simulated block commitment we need to:
 	// - use a custom state reader which uses both the primary db (tx, sd) and temporary commitment db (ttx, tsd)
 	// - touch the keys registered by diffTrackingWriter during IntraBlockState flush
 	simBlockComputeCommitment := func(ctx context.Context, ttx kv.TemporalTx, tsd *execctx.SharedDomains) ([]byte, error) {
-		tsd.GetCommitmentCtx().SetStateReader(newSimulateStateReader(ttx, tx, tsd, sd, firstMinTxNum, writesThroughView))
+		tsd.GetCommitmentCtx().SetStateReader(newSimulateStateReader(ttx, tx, tsd, sd, firstMinTxNum))
 		storageFullKey := make([]byte, length.Addr+length.Hash)
 		for address, locations := range touched {
 			addrValue := address.Value()
 			addressKey := addrValue[:]
-			tsd.GetCommitmentCtx().TouchKey(kv.AccountsDomain, string(addressKey), nil)
+			if err := tsd.GetCommitmentCtx().TouchKeyFromState(ttx, addressKey); err != nil {
+				return nil, err
+			}
 			s.logger.Debug("Touch key", "domain", kv.AccountsDomain, "key", address.Value().Hex()[2:])
 			for _, loc := range locations {
 				locValue := loc.Value()
 				locationKey := locValue[:]
 				copy(storageFullKey[:length.Addr], addressKey)
 				copy(storageFullKey[length.Addr:], locationKey)
-				tsd.GetCommitmentCtx().TouchKey(kv.StorageDomain, string(storageFullKey), nil)
+				if err := tsd.GetCommitmentCtx().TouchKeyFromState(ttx, storageFullKey); err != nil {
+					return nil, err
+				}
 				s.logger.Debug("Touch key", "domain", kv.StorageDomain, "key", address.Value().Hex()[2:]+loc.Value().Hex()[2:])
+			}
+		}
+		if inMemStorageWipesSupported(tsd) {
+			// The replay starts from the base block, so every storage the request removed is removed again.
+			for address := range s.sweptStorage {
+				addr := address.Value()
+				tsd.DeleteStorageSubtree(addr[:])
 			}
 		}
 

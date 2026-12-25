@@ -18,7 +18,6 @@ package sentinel
 
 import (
 	"context"
-	"net"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -331,17 +330,42 @@ func TestGoRoutinesOpeningPeerConnectionsConst(t *testing.T) {
 		"goRoutinesOpeningPeerConnections must be 4; changing this affects concurrency bounds")
 }
 
+func TestUnderservedSubnetsBelowMeshLowWatermark(t *testing.T) {
+	var coverage [attestationSubnetCount]int
+	for i := range coverage {
+		coverage[i] = 6
+	}
+	coverage[3] = 5
+	coverage[7] = 0
+
+	require.Equal(t, []subnetSearchState{{idx: 7, wanted: 6}, {idx: 3, wanted: 1}}, underservedSubnets(&coverage))
+}
+
+func TestPeerCoveringSubnetBelowMeshLowWatermarkIsWanted(t *testing.T) {
+	var coverage [attestationSubnetCount]int
+	for i := range coverage {
+		coverage[i] = 6
+	}
+	peerSubnets := bitfield.NewBitvector64()
+	peerSubnets.SetBitAt(3, true)
+
+	require.False(t, coversUnderservedSubnet(peerSubnets, &coverage))
+	coverage[3] = 5
+	require.True(t, coversUnderservedSubnet(peerSubnets, &coverage))
+	coverage[3] = 0
+	coverage[4] = 0
+	peerSubnets.SetBitAt(3, false)
+	require.False(t, coversUnderservedSubnet(peerSubnets, &coverage))
+}
+
 // A discv5 walk that finds no node blocks in Next; the search must still end when its context does.
 func TestFindPeersForSubnetsEndsWithItsContext(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
-	db, err := enode.OpenDBEx(t.Context(), "", t.TempDir(), log.Root())
+	listener, err := p2p.NewUDPv5Listener(t.Context(), &p2p.P2PConfig{IpAddr: "127.0.0.1", TmpDir: t.TempDir()},
+		discover.Config{PrivateKey: key, Log: log.Root()}, log.Root())
 	require.NoError(t, err)
-	defer db.Close()
-	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	require.NoError(t, err)
-	listener, err := discover.ListenV5(t.Context(), conn, enode.NewLocalNode(db, key), discover.Config{PrivateKey: key, Log: log.Root()})
-	require.NoError(t, err)
+	defer listener.LocalNode().Database().Close() // Close does not close it, and Windows cannot remove an open file
 	defer listener.Close()
 
 	ctx, cancel := context.WithCancel(t.Context())
@@ -415,32 +439,4 @@ func TestListenForPeersEndsWithItsContextWhileTheFilterRejectsEveryNode(t *testi
 	case <-time.After(5 * time.Second):
 		t.Fatal("peer discovery outlived its context")
 	}
-}
-
-func TestUnderservedSubnetsBelowMeshLowWatermark(t *testing.T) {
-	var coverage [attestationSubnetCount]int
-	for i := range coverage {
-		coverage[i] = 6
-	}
-	coverage[3] = 5
-	coverage[7] = 0
-
-	require.Equal(t, []subnetSearchState{{idx: 7, wanted: 6}, {idx: 3, wanted: 1}}, underservedSubnets(&coverage))
-}
-
-func TestPeerCoveringSubnetBelowMeshLowWatermarkIsWanted(t *testing.T) {
-	var coverage [attestationSubnetCount]int
-	for i := range coverage {
-		coverage[i] = 6
-	}
-	peerSubnets := bitfield.NewBitvector64()
-	peerSubnets.SetBitAt(3, true)
-
-	require.False(t, coversUnderservedSubnet(peerSubnets, &coverage))
-	coverage[3] = 5
-	require.True(t, coversUnderservedSubnet(peerSubnets, &coverage))
-	coverage[3] = 0
-	coverage[4] = 0
-	peerSubnets.SetBitAt(3, false)
-	require.False(t, coversUnderservedSubnet(peerSubnets, &coverage))
 }

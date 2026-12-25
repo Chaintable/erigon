@@ -3,6 +3,7 @@ package cltypes
 import (
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -69,22 +70,22 @@ func (e *ExecutionRequests) ensureLists() {
 		e.Deposits = solid.NewStaticListSSZ[*solid.DepositRequest](int(e.cfg.MaxDepositRequestsPerPayload), solid.SizeDepositRequest)
 	}
 	if e.Withdrawals == nil && progressive {
-		e.Withdrawals = solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.WithdrawalRequest](progressiveRequestDecodeLimit(solid.SizeWithdrawalRequest), solid.SizeWithdrawalRequest)
+		e.Withdrawals = solid.NewStaticProgressiveListSSZ[*solid.WithdrawalRequest](limitToInt(e.cfg.MaxWithdrawalRequestsPerPayload), solid.SizeWithdrawalRequest)
 	} else if e.Withdrawals == nil {
 		e.Withdrawals = solid.NewStaticListSSZ[*solid.WithdrawalRequest](int(e.cfg.MaxWithdrawalRequestsPerPayload), solid.SizeWithdrawalRequest)
 	}
 	if e.Consolidations == nil && progressive {
-		e.Consolidations = solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.ConsolidationRequest](progressiveRequestDecodeLimit(solid.SizeConsolidationRequest), solid.SizeConsolidationRequest)
+		e.Consolidations = solid.NewStaticProgressiveListSSZ[*solid.ConsolidationRequest](limitToInt(e.cfg.MaxConsolidationRequestsPerPayload), solid.SizeConsolidationRequest)
 	} else if e.Consolidations == nil {
 		e.Consolidations = solid.NewStaticListSSZ[*solid.ConsolidationRequest](int(e.cfg.MaxConsolidationRequestsPerPayload), solid.SizeConsolidationRequest)
 	}
 	if e.BuilderDeposits == nil && progressive {
-		e.BuilderDeposits = solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.BuilderDepositRequest](progressiveRequestDecodeLimit(solid.SizeBuilderDepositRequest), solid.SizeBuilderDepositRequest)
+		e.BuilderDeposits = solid.NewStaticProgressiveListSSZ[*solid.BuilderDepositRequest](limitToInt(e.cfg.MaxBuilderDepositRequestsPerPayload), solid.SizeBuilderDepositRequest)
 	} else if e.BuilderDeposits == nil {
 		e.BuilderDeposits = solid.NewStaticListSSZ[*solid.BuilderDepositRequest](int(e.cfg.MaxBuilderDepositRequestsPerPayload), solid.SizeBuilderDepositRequest)
 	}
 	if e.BuilderExits == nil && progressive {
-		e.BuilderExits = solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.BuilderExitRequest](progressiveRequestDecodeLimit(solid.SizeBuilderExitRequest), solid.SizeBuilderExitRequest)
+		e.BuilderExits = solid.NewStaticProgressiveListSSZ[*solid.BuilderExitRequest](limitToInt(e.cfg.MaxBuilderExitRequestsPerPayload), solid.SizeBuilderExitRequest)
 	} else if e.BuilderExits == nil {
 		e.BuilderExits = solid.NewStaticListSSZ[*solid.BuilderExitRequest](int(e.cfg.MaxBuilderExitRequestsPerPayload), solid.SizeBuilderExitRequest)
 	}
@@ -248,19 +249,19 @@ func (e *ExecutionRequests) validateForConfig(cfg *clparams.BeaconChainConfig) e
 
 func (e *ExecutionRequests) validateListsPresent() error {
 	if e.Deposits == nil {
-		return fmt.Errorf("nil deposit requests")
+		return errors.New("nil deposit requests")
 	}
 	if e.Withdrawals == nil {
-		return fmt.Errorf("nil withdrawal requests")
+		return errors.New("nil withdrawal requests")
 	}
 	if e.Consolidations == nil {
-		return fmt.Errorf("nil consolidation requests")
+		return errors.New("nil consolidation requests")
 	}
 	if e.BuilderDeposits == nil {
-		return fmt.Errorf("nil builder deposit requests")
+		return errors.New("nil builder deposit requests")
 	}
 	if e.BuilderExits == nil {
-		return fmt.Errorf("nil builder exit requests")
+		return errors.New("nil builder exit requests")
 	}
 	return nil
 }
@@ -281,23 +282,23 @@ func (e *ExecutionRequests) validateListElements() error {
 	return solid.RangeErr(e.BuilderExits, rejectNilRequest("builder exit", func(request *solid.BuilderExitRequest) bool { return request == nil }))
 }
 
-func (e *ExecutionRequests) validateForPersistence(_ *clparams.BeaconChainConfig) error {
+func (e *ExecutionRequests) validateForPersistence(cfg *clparams.BeaconChainConfig) error {
 	if err := e.validateListsPresent(); err != nil {
 		return err
 	}
 	if err := e.Deposits.ValidateBounds(progressiveRequestDecodeLimit(solid.SizeDepositRequest)); err != nil {
 		return fmt.Errorf("deposits exceed decoder resource limit: %w", err)
 	}
-	if err := e.Withdrawals.ValidateBounds(progressiveRequestDecodeLimit(solid.SizeWithdrawalRequest)); err != nil {
+	if err := e.Withdrawals.ValidateBounds(limitToInt(cfg.MaxWithdrawalRequestsPerPayload)); err != nil {
 		return fmt.Errorf("withdrawals exceed decoder resource limit: %w", err)
 	}
-	if err := e.Consolidations.ValidateBounds(progressiveRequestDecodeLimit(solid.SizeConsolidationRequest)); err != nil {
+	if err := e.Consolidations.ValidateBounds(limitToInt(cfg.MaxConsolidationRequestsPerPayload)); err != nil {
 		return fmt.Errorf("consolidations exceed decoder resource limit: %w", err)
 	}
-	if err := e.BuilderDeposits.ValidateBounds(progressiveRequestDecodeLimit(solid.SizeBuilderDepositRequest)); err != nil {
+	if err := e.BuilderDeposits.ValidateBounds(limitToInt(cfg.MaxBuilderDepositRequestsPerPayload)); err != nil {
 		return fmt.Errorf("builder deposits exceed decoder resource limit: %w", err)
 	}
-	if err := e.BuilderExits.ValidateBounds(progressiveRequestDecodeLimit(solid.SizeBuilderExitRequest)); err != nil {
+	if err := e.BuilderExits.ValidateBounds(limitToInt(cfg.MaxBuilderExitRequestsPerPayload)); err != nil {
 		return fmt.Errorf("builder exits exceed decoder resource limit: %w", err)
 	}
 	return e.validateListElements()
@@ -321,10 +322,10 @@ func (e *ExecutionRequests) UnmarshalJSON(b []byte) error {
 	newBuilderExits := solid.NewStaticListSSZ[*solid.BuilderExitRequest](int(e.cfg.MaxBuilderExitRequestsPerPayload), solid.SizeBuilderExitRequest)
 	if e.effectiveVersion() >= clparams.GloasVersion {
 		newDeposits = solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.DepositRequest](progressiveRequestDecodeLimit(solid.SizeDepositRequest), solid.SizeDepositRequest)
-		newWithdrawals = solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.WithdrawalRequest](progressiveRequestDecodeLimit(solid.SizeWithdrawalRequest), solid.SizeWithdrawalRequest)
-		newConsolidations = solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.ConsolidationRequest](progressiveRequestDecodeLimit(solid.SizeConsolidationRequest), solid.SizeConsolidationRequest)
-		newBuilderDeposits = solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.BuilderDepositRequest](progressiveRequestDecodeLimit(solid.SizeBuilderDepositRequest), solid.SizeBuilderDepositRequest)
-		newBuilderExits = solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.BuilderExitRequest](progressiveRequestDecodeLimit(solid.SizeBuilderExitRequest), solid.SizeBuilderExitRequest)
+		newWithdrawals = solid.NewStaticProgressiveListSSZ[*solid.WithdrawalRequest](limitToInt(e.cfg.MaxWithdrawalRequestsPerPayload), solid.SizeWithdrawalRequest)
+		newConsolidations = solid.NewStaticProgressiveListSSZ[*solid.ConsolidationRequest](limitToInt(e.cfg.MaxConsolidationRequestsPerPayload), solid.SizeConsolidationRequest)
+		newBuilderDeposits = solid.NewStaticProgressiveListSSZ[*solid.BuilderDepositRequest](limitToInt(e.cfg.MaxBuilderDepositRequestsPerPayload), solid.SizeBuilderDepositRequest)
+		newBuilderExits = solid.NewStaticProgressiveListSSZ[*solid.BuilderExitRequest](limitToInt(e.cfg.MaxBuilderExitRequestsPerPayload), solid.SizeBuilderExitRequest)
 	}
 	c := struct {
 		Deposits        *solid.ListSSZ[*solid.DepositRequest]        `json:"deposits"`
@@ -395,7 +396,7 @@ func (e *ExecutionRequests) UnmarshalJSON(b []byte) error {
 	e.BuilderExits = c.BuilderExits
 	e.ensureLists()
 	if e.effectiveVersion() < clparams.GloasVersion && (e.BuilderDeposits.Len() > 0 || e.BuilderExits.Len() > 0) {
-		return fmt.Errorf("builder execution requests before gloas")
+		return errors.New("builder execution requests before gloas")
 	}
 	return nil
 }
@@ -463,14 +464,14 @@ func DecodeExecutionRequestsList(cfg *clparams.BeaconChainConfig, requests []hex
 			}
 		case byte(cfg.BuilderDepositRequestType):
 			if version < clparams.GloasVersion {
-				return nil, fmt.Errorf("builder deposit request before gloas")
+				return nil, errors.New("builder deposit request before gloas")
 			}
 			if err := out.BuilderDeposits.DecodeSSZ(data, int(version)); err != nil {
 				return nil, err
 			}
 		case byte(cfg.BuilderExitRequestType):
 			if version < clparams.GloasVersion {
-				return nil, fmt.Errorf("builder exit request before gloas")
+				return nil, errors.New("builder exit request before gloas")
 			}
 			if err := out.BuilderExits.DecodeSSZ(data, int(version)); err != nil {
 				return nil, err

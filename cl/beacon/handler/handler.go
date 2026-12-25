@@ -17,6 +17,7 @@
 package handler
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"sync"
@@ -39,6 +40,7 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	"github.com/erigontech/erigon/cl/persistence/state/historical_states_reader"
 	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
+	"github.com/erigontech/erigon/cl/phase1/envelope_history"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/phase1/network/gossip"
@@ -209,6 +211,7 @@ type ApiHandler struct {
 	mux *chi.Mux
 
 	blockReader          freezeblocks.BeaconSnapshotReader
+	envelopeRebuilder    envelopeRebuilder
 	indiciesDB           kv.RwDB
 	netConfig            *clparams.NetworkConfig
 	ethClock             eth_clock.EthereumClock
@@ -243,8 +246,7 @@ type ApiHandler struct {
 
 	// Validator data structures
 	validatorParams *validator_params.ValidatorParams
-	// unregisteredProposers remembers which proposers have already been warned about, so the
-	// warning is once per proposer rather than once per proposal.
+	// Bounded cache for fee-recipient warnings; eviction permits a later warning for a proposer.
 	unregisteredProposers     *lru.Cache[uint64, struct{}]
 	blobBundles               blobBundleCache // Keep recent bundled blobs from the execution layer.
 	engine                    execution_client.ExecutionEngine
@@ -256,8 +258,10 @@ type ApiHandler struct {
 	syncMessagePool           sync_contribution_pool.SyncContributionPool
 	committeeSub              committee_subscription.CommitteeSubscribe
 	attestationProducer       attestation_producer.AttestationDataProducer
-	attestationDataImportWait time.Duration
+	importWait                time.Duration
+	// Each endpoint that waits for an import has its own per-slot budget, so a caller of one does not cut the wait of the other.
 	attestationDataWaitedSlot atomic.Uint64
+	headRootWaitedSlot        atomic.Uint64
 	aggregatePool             aggregation.AggregationPool
 
 	// services
@@ -292,6 +296,11 @@ type ApiHandler struct {
 	builderRoutes                           *builderRouteStore
 	// Keyed by envelope root: it covers the block root and builder index, so a second envelope for the same block and builder does not hide the first.
 	executionPayloadEnvelopeBroadcasts *lru.Cache[[32]byte, struct{}]
+}
+
+type envelopeRebuilder interface {
+	Prepare(context.Context, kv.Tx, uint64, common.Hash) (*envelope_history.PreparedRebuild, error)
+	Rebuild(context.Context, *envelope_history.PreparedRebuild) (*cltypes.SignedExecutionPayloadEnvelope, error)
 }
 
 func NewApiHandler(
@@ -335,6 +344,7 @@ func NewApiHandler(
 	executionPayloadBidService services.ExecutionPayloadBidService,
 	payloadAttestationService services.PayloadAttestationService,
 	proposerPreferencesService services.ProposerPreferencesService,
+	rebuilder envelopeRebuilder,
 ) *ApiHandler {
 	blobBundles, err := lru.New[common.Bytes48, BlobBundle]("blobs", blobBundleCacheSize(beaconChainConfig))
 	if err != nil {
@@ -378,6 +388,7 @@ func NewApiHandler(
 		forkchoiceStore:       forkchoiceStore,
 		operationsPool:        operationsPool,
 		blockReader:           rcsn,
+		envelopeRebuilder:     rebuilder,
 		syncedData:            syncedData,
 		stateReader:           stateReader,
 		caplinStateSnapshots:  caplinStateSnapshots,
@@ -394,7 +405,7 @@ func NewApiHandler(
 		columnStorage:                      columnStorage,
 		caplinSnapshots:                    blobSnapshots,
 		attestationProducer:                attestationProducer,
-		attestationDataImportWait:          defaultAttestationDataImportWait,
+		importWait:                         defaultImportWait,
 		blobBundles:                        blobBundles,
 		engine:                             engine,
 		syncMessagePool:                    syncMessagePool,
@@ -492,12 +503,6 @@ func (a *ApiHandler) clearExecutionPayloadEnvelopeRetry(key executionPayloadEnve
 	a.executionPayloadEnvelopeRetryMu.Lock()
 	defer a.executionPayloadEnvelopeRetryMu.Unlock()
 	a.executionPayloadEnvelopeRetries.Remove(key)
-}
-
-func (a *ApiHandler) Init() {
-	a.o.Do(func() {
-		a.init()
-	})
 }
 
 func (a *ApiHandler) init() {
@@ -613,6 +618,7 @@ func (a *ApiHandler) init() {
 							r.Post("/validator_balances", beaconhttp.HandleEndpointFunc(a.PostEthV1BeaconValidatorsBalances))
 							r.Get("/validators/{validator_id}", beaconhttp.HandleEndpointFunc(a.GetEthV1BeaconStatesValidator))
 							r.Get("/validator_identities", beaconhttp.HandleEndpointFunc(a.GetEthV1ValidatorIdentities))
+							r.Post("/validator_identities", beaconhttp.HandleEndpointFunc(a.PostEthV1ValidatorIdentities))
 							r.Get("/pending_consolidations", beaconhttp.HandleEndpointFunc(a.GetEthV1BeaconStatesPendingConsolidations))
 							r.Get("/pending_deposits", beaconhttp.HandleEndpointFunc(a.GetEthV1BeaconStatesPendingDeposits))
 							r.Get("/pending_partial_withdrawals", beaconhttp.HandleEndpointFunc(a.GetEthV1BeaconStatesPendingPartialWithdrawals))
@@ -676,7 +682,7 @@ func (a *ApiHandler) init() {
 						r.Get("/attestations", beaconhttp.HandleEndpointFunc(a.GetEthV2BeaconPoolAttestations))
 						r.Post("/attestations", a.PostEthV2BeaconPoolAttestations)
 						r.Get("/attester_slashings", beaconhttp.HandleEndpointFunc(a.GetEthV1BeaconPoolAttesterSlashings)) // reuse
-						r.Post("/attester_slashings", a.PostEthV1BeaconPoolAttesterSlashings)                              // resue
+						r.Post("/attester_slashings", a.PostEthV2BeaconPoolAttesterSlashings)
 					})
 					if a.builderRelayEnabled() {
 						r.Post("/blinded_blocks", beaconhttp.HandleEndpointFunc(a.PostEthV2BlindedBlocks))
@@ -696,7 +702,6 @@ func (a *ApiHandler) init() {
 		})
 		if a.routerCfg.Validator {
 			r.Get("/v3/validator/blocks/{slot}", beaconhttp.HandleEndpointFunc(a.GetEthV3ValidatorBlock))
-			r.Get("/v4/validator/blocks/{slot}", beaconhttp.HandleEndpointFunc(a.GetEthV3ValidatorBlock))
 			r.Post("/v4/validator/blocks/{slot}", beaconhttp.HandleEndpointFunc(a.PostEthV4ValidatorBlock))
 		}
 	})

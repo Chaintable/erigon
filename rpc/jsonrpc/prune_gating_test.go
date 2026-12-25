@@ -21,7 +21,9 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"math/big"
+	"strings"
 	"testing"
 	"time"
 
@@ -35,6 +37,8 @@ import (
 	"github.com/erigontech/erigon/db/kv/kvcfg"
 	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/db/rawdb"
+	"github.com/erigontech/erigon/db/snapshotsync/blocksnapshots"
+	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/protocol/params"
@@ -71,7 +75,7 @@ type pruneGateBoundary int
 
 const (
 	gatedByBlocks        pruneGateBoundary = iota // Mode.Blocks via checkPruneBlocks
-	gatedByHistory                                // Mode.History via checkPruneHistory
+	gatedByHistory                                // Mode.History
 	gatedByReceipts                               // Mode.Receipts-unless-following-history via checkReceiptsAvailable
 	gatedByBlockReceipts                          // both of the above via checkBlockReceiptsAvailable
 	gatedByBlockHistory                           // Mode.Blocks and Mode.History via checkBlockHistoryAvailable
@@ -316,35 +320,35 @@ var pruneGatingEndpoints = []pruneGatingEndpoint{
 		})
 	}},
 	{"trace_block", gatedByBlockHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
-		return apis.trace.Block(ctx, rpc.BlockNumber(ref.num), new(bool), nil)
+		return apis.trace.Block(ctx, rpc.BlockNumber(ref.num), nil)
 	}},
 	{"trace_transaction", gatedByBlockHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
-		return apis.trace.Transaction(ctx, ref.txHash, new(bool), nil)
+		return apis.trace.Transaction(ctx, ref.txHash, nil)
 	}},
 	{"trace_get", gatedByBlockHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
-		return apis.trace.Get(ctx, ref.txHash, nil, new(bool), nil)
+		return apis.trace.Get(ctx, ref.txHash, nil, nil)
 	}},
 	{"trace_filter", gatedByBlockHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		return streamedResult(func(stream *jsonstream.Stream) error {
-			return apis.trace.Filter(ctx, blockTraceFilter(ref.num), new(bool), nil, stream)
+			return apis.trace.Filter(ctx, blockTraceFilter(ref.num), nil, stream)
 		})
 	}},
 	{"trace_replayTransaction", gatedByBlockHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
-		return apis.trace.ReplayTransaction(ctx, ref.txHash, []string{TraceTypeTrace}, new(bool), nil)
+		return apis.trace.ReplayTransaction(ctx, ref.txHash, []string{TraceTypeTrace}, nil)
 	}},
 	{"trace_replayBlockTransactions", gatedByBlockHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
-		return apis.trace.ReplayBlockTransactions(ctx, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num)), []string{TraceTypeTrace}, new(bool), nil)
+		return apis.trace.ReplayBlockTransactions(ctx, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num)), []string{TraceTypeTrace}, nil)
 	}},
 	// A call is executed on the state a block leaves behind, which the body it came
 	// from is not needed for.
 	{"trace_call", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		bnh := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num))
-		return apis.trace.Call(ctx, TraceCallParam{From: &testAddr, To: &common.Address{}}, []string{TraceTypeTrace}, &bnh, nil)
+		return apis.trace.Call(ctx, TraceCallParam{From: &testAddr, To: &common.Address{}}, []string{TraceTypeTrace}, &bnh, nil, nil)
 	}},
 	{"debug_traceCall", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		bnh := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num))
 		return streamedResult(func(stream *jsonstream.Stream) error {
-			return apis.debug.TraceCall(ctx, ethapi.CallArgs{From: &testAddr, To: &common.Address{}}, &bnh, &tracersConfig.TraceConfig{}, stream)
+			return apis.debug.TraceCall(ctx, ethapi.CallArgs{From: &testAddr, To: &common.Address{}}, &bnh, &DebugTraceCallConfig{}, stream)
 		})
 	}},
 	// A witness re-executes the block, so it reads the body and the state history
@@ -389,7 +393,7 @@ var pruneGatingEndpoints = []pruneGatingEndpoint{
 	}},
 	{"trace_callMany", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		bnh := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num))
-		return apis.trace.CallMany(ctx, traceCallManyRequest(), &bnh, nil)
+		return apis.trace.CallMany(ctx, traceCallManyRequest(), &bnh, nil, nil)
 	}},
 	{"debug_traceCallMany", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		bundles, simulate := pruneGatingBundle(ref.num)
@@ -558,8 +562,20 @@ func TestPruneModeEndpointGating(t *testing.T) {
 				for _, leg := range legs {
 					t.Run(ep.name+"/"+leg.name, func(t *testing.T) {
 						res, err := ep.call(t.Context(), apis, leg.ref)
-						if pruneGateFires(ep.boundary, cfg, leg.ref.num, chainInfo.head) {
+						pruned := pruneGateFires(ep.boundary, cfg, leg.ref.num, chainInfo.head)
+						if feeHistory, ok := res.(*feeHistoryResult); ok {
+							require.NoError(t, err)
+							require.NotNil(t, feeHistory)
+							blocks := 1
+							if pruned {
+								blocks = 0
+							}
+							require.Len(t, feeHistory.GasUsedRatio, blocks)
+						} else if pruned {
 							require.ErrorIs(t, err, state.ErrPruned)
+							if strings.HasPrefix(ep.name, "trace_") {
+								requirePrunedHistoryCode(t, err)
+							}
 						} else {
 							require.NoError(t, err)
 							require.NotNil(t, res)
@@ -569,6 +585,16 @@ func TestPruneModeEndpointGating(t *testing.T) {
 			}
 		})
 	}
+}
+
+// requirePrunedHistoryCode checks that a pruned-history rejection reaches the client
+// as 4444, with the "Pruned history unavailable" prefix before the original message.
+func requirePrunedHistoryCode(t *testing.T, err error) {
+	t.Helper()
+	coded, ok := errors.AsType[rpc.Error](err)
+	require.True(t, ok, "error carries no RPC code: %v", err)
+	require.Equal(t, 4444, coded.ErrorCode())
+	require.True(t, strings.HasPrefix(coded.Error(), "Pruned history unavailable: "+state.ErrPruned.Error()), coded.Error())
 }
 
 func pruneGateFires(boundary pruneGateBoundary, cfg pruneGatingConfig, blockNum, head uint64) bool {
@@ -718,8 +744,7 @@ func requirePersistedReceipts(t *testing.T, m *execmoduletester.ExecModuleTester
 }
 
 const (
-	// One transaction plus two system transactions per block, so a step holds one block
-	// and the retirement cutoff can land inside the chain.
+	// With the default one user transaction per block, a step holds one block.
 	prunedHistoryStepSize      = 3
 	prunedHistoryMaxReorgDepth = 2
 	prunedHistoryChainLen      = 24
@@ -728,7 +753,9 @@ const (
 )
 
 type prunedHistoryConfig struct {
-	mode prune.Mode
+	mode                 prune.Mode
+	transactionsPerBlock int
+	generateBlock        func(*execmoduletester.ExecModuleTester, *blockgen.BlockGen)
 	// receiptCache runs the chain with the receipt cache enabled and persisted, the only
 	// source of receipts left once history is retired.
 	receiptCache bool
@@ -756,10 +783,16 @@ func setupPhysicallyPrunedHistory(t *testing.T, cfg prunedHistoryConfig) (pruneG
 
 	signer := types.LatestSignerForChainID(m.ChainConfig.ChainID)
 	c, err := m.GenerateChain(prunedHistoryChainLen, func(_ int, block *blockgen.BlockGen) {
-		txn, err := types.SignTx(types.NewTransaction(block.TxNonce(m.Address), common.Address{1},
-			uint256.NewInt(10_000), params.TxGas, uint256.NewInt(m.Genesis.BaseFee().Uint64()), nil), *signer, m.Key)
-		require.NoError(t, err)
-		block.AddTx(txn)
+		if cfg.generateBlock != nil {
+			cfg.generateBlock(m, block)
+			return
+		}
+		for range max(1, cfg.transactionsPerBlock) {
+			txn, err := types.SignTx(types.NewTransaction(block.TxNonce(m.Address), common.Address{1},
+				uint256.NewInt(10_000), params.TxGas, uint256.NewInt(m.Genesis.BaseFee().Uint64()), nil), *signer, m.Key)
+			require.NoError(t, err)
+			block.AddTx(txn)
+		}
 	})
 	require.NoError(t, err)
 
@@ -811,7 +844,9 @@ func requireRetiredAbove(t *testing.T, m *execmoduletester.ExecModuleTester, dom
 	defer tx.Rollback()
 	maxTxNum, err := m.BlockReader.TxnumReader().Max(t.Context(), tx, blockNum)
 	require.NoError(t, err)
-	require.Greater(t, tx.Debug().HistoryStartFrom(domain), maxTxNum,
+	historyStart, err := tx.Debug().HistoryStartFrom(domain)
+	require.NoError(t, err)
+	require.Greater(t, historyStart, maxTxNum,
 		"%s must be retired above block %d for the fixture to mean anything", domain, blockNum)
 }
 
@@ -849,6 +884,77 @@ func dropTransactions(t *testing.T, db kv.TemporalRwDB, from, to uint64) {
 		}
 	}
 	require.NoError(t, rwTx.Commit())
+}
+
+func dropBodies(t *testing.T, db kv.TemporalRwDB, from, to uint64) {
+	t.Helper()
+	ctx := context.Background()
+	rwTx, err := db.BeginTemporalRw(ctx)
+	require.NoError(t, err)
+	defer rwTx.Rollback()
+	for num := from; num < to; num++ {
+		hash, err := rawdb.ReadCanonicalHash(rwTx, num)
+		require.NoError(t, err)
+		rawdb.DeleteBody(rwTx, hash, num)
+	}
+	require.NoError(t, rwTx.Commit())
+}
+
+func writeHistoryStart(tx kv.RwTx, startTxNum uint64) error {
+	key := hexutil.EncodeTs(startTxNum)
+	for _, table := range []string{kv.TblAccountHistoryKeys, kv.TblStorageHistoryKeys, kv.TblCodeHistoryKeys} {
+		if err := tx.ClearTable(table); err != nil {
+			return err
+		}
+		if err := tx.Put(table, key, []byte{1}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type historyFloorDB struct {
+	kv.TemporalRoDB
+	startTxNum uint64
+	starts     map[kv.Domain]uint64
+}
+
+func (db historyFloorDB) BeginTemporalRo(ctx context.Context) (kv.TemporalTx, error) {
+	tx, err := db.TemporalRoDB.BeginTemporalRo(ctx) //nolint:gocritic // Ownership passes to the caller.
+	if err != nil {
+		return nil, err
+	}
+	return historyFloorTx{TemporalTx: tx, startTxNum: db.startTxNum, starts: db.starts}, nil
+}
+
+type historyFloorTx struct {
+	kv.TemporalTx
+	startTxNum uint64
+	starts     map[kv.Domain]uint64
+	errs       map[kv.Domain]error
+}
+
+func (tx historyFloorTx) BlockFilesRoTx() *blocksnapshots.View {
+	return tx.TemporalTx.(freezeblocks.HasBlockFilesRoTx).BlockFilesRoTx()
+}
+
+func (tx historyFloorTx) Debug() kv.TemporalDebugTx {
+	return historyFloorDebugTx{TemporalDebugTx: tx.TemporalTx.Debug(), startTxNum: tx.startTxNum, starts: tx.starts, errs: tx.errs}
+}
+
+type historyFloorDebugTx struct {
+	kv.TemporalDebugTx
+	startTxNum uint64
+	starts     map[kv.Domain]uint64
+	errs       map[kv.Domain]error
+}
+
+func (tx historyFloorDebugTx) HistoryStartFrom(domain kv.Domain) (uint64, error) {
+	start, ok := tx.starts[domain]
+	if !ok {
+		start = tx.startTxNum
+	}
+	return start, tx.errs[domain]
 }
 
 // TestGetBlockByTimestampGatesGenesisBranch pins the gate on the branch that answers

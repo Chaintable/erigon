@@ -59,8 +59,9 @@ Methods Naming:
  BuildFiles: write (and index) collated steps into new immutable files
  Merge: fold adjacent visible files into a bigger one - only produces a new file; the small inputs become garbage
  Retire: drop old visible files past the prune window; unlink deferred until no reader references them
-   Merge and Retire read/delete only visible files. Invisible garbage (subsumed/overlapping) is dropped by a
-   separate clean-up: RemoveOverlaps / cleanAfterMerge (also the "clean garbage" CLI tools).
+   Merge reads and deletes only visible files. Retire also detaches invisible files that end at or before its
+   boundary. Other invisible garbage (subsumed/overlapping) is dropped by a separate clean-up:
+   RemoveOverlaps / cleanAfterMerge (also the "clean garbage" CLI tools).
  Get: exact match of criteria
  Range: [from, to). from=nil means StartOfTable, to=nil means EndOfTable, rangeLimit=-1 means Unlimited
      Range is analog of SQL's: SELECT * FROM Table WHERE k>=from AND k<to ORDER BY k ASC/DESC LIMIT n
@@ -211,6 +212,10 @@ type RwTx interface {
 	RwCursor(table string) (RwCursor, error)
 	RwCursorDupSort(table string) (RwCursorDupSort, error)
 
+	// DeleteRange deletes all keys in [from, to) and returns the number of removed key/value pairs.
+	// to==nil deletes through the last key.
+	DeleteRange(table string, from, to []byte) (uint64, error)
+
 	Commit() error // Commit all the operations of a transaction into the database.
 
 	ApplyRw(ctx context.Context, f func(tx RwTx) error) error
@@ -352,11 +357,6 @@ func (c *RwCursorPseudoDupSort) CountDuplicates() (uint64, error) {
 }
 
 const Unlim int = -1 // const Unbounded/EOF/EndOfTable []byte = nil
-
-type StatelessRwTx interface {
-	Getter
-	Putter
-}
 
 type GetPut interface {
 	Getter
@@ -527,17 +527,29 @@ func UnderlyingTx(tx TemporalTx) TemporalTx {
 	return nil
 }
 
-type TemporalTx interface {
-	Tx
-	TemporalGetter
-	WithFreezeInfo
-	GetLatestValSize(name Domain, k []byte) (size int, found bool, err error)
+// UnderlyingTxIsWritable checks the transaction returned by UnderlyingTx, not
+// the wrapper's method set.
+func UnderlyingTxIsWritable(tx TemporalTx) bool {
+	_, writable := UnderlyingTx(tx).(TemporalRwTx)
+	return writable
+}
 
+// AsOfGetter reads state as of a txNum.
+type AsOfGetter interface {
 	// GetAsOf - state as of given `ts`
 	// Example: GetAsOf(Account, key, txNum) - returns account's value before `txNum` transaction changed it
 	// To re-execute `txNum` on historical state - do `DomainGetAsOf(key, txNum)` to read state
 	// `ok = false` means: key not found. or "future txNum" passed.
 	GetAsOf(name Domain, k []byte, ts uint64) (v []byte, ok bool, err error)
+}
+
+type TemporalTx interface {
+	Tx
+	TemporalGetter
+	AsOfGetter
+	WithFreezeInfo
+	GetLatestValSize(name Domain, k []byte) (size int, found bool, err error)
+
 	RangeAsOf(name Domain, fromKey, toKey []byte, ts uint64, asc order.By, limit int) (it stream.KV, err error)
 
 	// IndexRange - return iterator over range of inverted index for given key `k`
@@ -548,6 +560,9 @@ type TemporalTx interface {
 	// Example: IndexRange("IndexName", 10, 5, order.Desc, -1)
 	// Example: IndexRange("IndexName", -1, -1, order.Asc, 10)
 	IndexRange(name InvertedIdx, k []byte, fromTs, toTs int, asc order.By, limit int) (timestamps stream.U64, err error)
+
+	// IndexJoin - return iterator over the timestamps that match query `q`, see IndexQuery
+	IndexJoin(q IndexQuery) (timestamps stream.U64, err error)
 
 	// HistorySeek - like `GetAsOf` but without latest state - only for `History`
 	// `ok == true && v != nil && len(v) == 0` means key-creation even
@@ -588,8 +603,12 @@ type TemporalDebugTx interface {
 	CurrentDomainVersion(domain Domain) version.Version
 	TxNumsInFiles(domains ...Domain) (minTxNum uint64)
 
-	// HistoryStartFrom return the earliest known txnum in history of a given domain
-	HistoryStartFrom(domainName Domain) uint64
+	// HistoryStartFrom returns the earliest known txNum in a domain's history.
+	HistoryStartFrom(domainName Domain) (uint64, error)
+	// HistoryCoverageStart returns the first txNum the history of a given domain covers: the later start of its values and index files, or the end of the domain's frozen files when history lives only in the DB
+	HistoryCoverageStart(domainName Domain) uint64
+	// HistoryRecordedInDB reports whether the DB (not the files) holds history records of a given domain for any txNum in [fromTxNum, toTxNum)
+	HistoryRecordedInDB(domainName Domain, fromTxNum, toTxNum uint64) (bool, error)
 
 	// DomainProgress is a best-effort progress number for reporting: it mixes
 	// an exclusive files end with an inclusive DB txNum (so it is ±1 depending
@@ -654,14 +673,19 @@ func WithFlushCallback(domain Domain, cb func(k []byte, v []byte, step Step, txN
 
 type TemporalMemBatch interface {
 	DomainPut(domain Domain, k string, v []byte, txNum uint64, preval []byte) error
+	// DomainPutOwned is DomainPut that keeps v instead of a copy: v must be heap
+	// memory that nobody changes after the call.
+	DomainPutOwned(domain Domain, k string, v []byte, txNum uint64, preval []byte) error
 	DomainDel(domain Domain, k string, txNum uint64, preval []byte) error
 	// GetLatest returns the key's latest in-mem value. On a miss, step carries
 	// the key's in-flight-unwind bound — NoStepBound when none — so callers
 	// can bound their fall-through read.
 	GetLatest(domain Domain, key []byte) (v []byte, step Step, ok bool)
 	GetDiffset(tx RwTx, blockHash common.Hash, blockNumber uint64) ([DomainLen][]DomainEntryDiff, bool, error)
+	DiffsetHashes(blockNumber uint64) []common.Hash
 	Merge(other TemporalMemBatch) error
 	IndexAdd(table InvertedIdx, key []byte, txNum uint64) (err error)
+	// IteratePrefix with a nil roTx visits only the keys written in memory; only the storage domain supports it.
 	IteratePrefix(domain Domain, prefix []byte, roTx Tx, it func(k []byte, v []byte) (cont bool, err error)) error
 	SizeEstimate() uint64
 	Flush(ctx context.Context, tx RwTx, opts ...FlushOption) error
@@ -719,13 +743,6 @@ type TemporalPutDel interface {
 	DomainDelPrefix(domain Domain, prefix []byte, txNum uint64) error
 }
 
-type FinalityContext interface {
-	PruneToBlockNum() uint64
-	RetireToBlockNum() uint64
-	MaxReorgDepth() uint64
-	ReadyForCollation(ctx context.Context, db TemporalRoDB, stepLastTxNum uint64) (finalisedBlockNum, lastBlockInStep, lastBlockInDB, lastTxInDB uint64, ok bool, err error)
-}
-
 type TemporalRoDB interface {
 	RoDB
 	SnapshotNotifier
@@ -742,10 +759,11 @@ type TemporalRwDB interface {
 	BeginTemporalRwNosync(ctx context.Context) (TemporalRwTx, error)
 	UpdateTemporal(ctx context.Context, f func(tx TemporalRwTx) error) error
 	OpenStateSnapshots(ctx context.Context) error
-	BuildFiles2(ctx context.Context, fromStep, toStep Step, finalityCtx FinalityContext, doMerge bool) error
-	BuildFilesInBackground(finalityCtx FinalityContext) chan struct{}
+	// collateToTxNum is the last txnum no unwind can reach; only steps ending at or below it are collated.
+	BuildFiles2(ctx context.Context, fromStep, toStep Step, collateToTxNum uint64, doMerge bool) error
+	BuildFilesInBackground(collateToTxNum uint64) chan struct{}
 	BuildMissedAccessors(ctx context.Context, workers int, opts ...BuildAccessorsOption) error
-	CollateAndPrune(ctx context.Context, pruneFn func(tx TemporalRwTx) (FinalityContext, error)) (bool, <-chan struct{}, error)
+	CollateAndPrune(ctx context.Context, pruneFn func(tx TemporalRwTx) (collateToTxNum uint64, err error)) (bool, <-chan struct{}, error)
 }
 
 // ---- non-important utilities
@@ -756,14 +774,6 @@ type HasSpaceDirty interface {
 	SpaceDirty() (uint64, uint64, error)
 }
 
-// HasDeleteRange deletes all keys in [from, to) (to==nil deletes through the
-// last key) and returns the number removed. mdbx implements it as a native bulk
-// B-tree cut — far faster than per-key deletion; other backends may emulate it
-// by iterating, so hot-path callers should prefer the mdbx-backed tx.
-type HasDeleteRange interface {
-	DeleteRange(table string, from, to []byte) (uint64, error)
-}
-
 // BucketMigrator used for buckets migration, don't use it in usual app code
 type BucketMigrator interface {
 	ListTables() ([]string, error)
@@ -771,16 +781,6 @@ type BucketMigrator interface {
 	CreateTable(string) error
 	ExistsTable(string) (bool, error)
 	ClearTable(string) error
-}
-
-// PendingMutations in-memory storage of changes
-// Later they can either be flushed to the database or abandon
-type PendingMutations interface {
-	Putter
-	// Flush all in-memory data into `tx`
-	Flush(ctx context.Context, tx RwTx) error
-	Close()
-	BatchSize() int
 }
 
 type (
@@ -904,6 +904,9 @@ var ErrAttemptToDeleteNonDeprecatedBucket = errors.New("only buckets from dbutil
 // ErrReadTxLimitExceeded is returned by BeginRo when the read-tx semaphore is full and no slot is
 // available for a new concurrent read transaction. The RPC layer remaps this to HTTP 503 / JSON-RPC -32005.
 var ErrReadTxLimitExceeded = errors.New("read-tx limit exceeded: too many concurrent read transactions")
+
+// ErrPrefetchIncomplete reports a batch prefetch that stopped with key lookups still pending.
+var ErrPrefetchIncomplete = errors.New("batch prefetch stopped with lookups pending")
 
 // ErrInMemHistoryDisabled is returned by TemporalMemBatch history reads when the batch keeps only
 // the latest value per key, so no historical answer exists in memory. Overlay read views treat it as

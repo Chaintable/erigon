@@ -130,7 +130,11 @@ func newTestP2PManager(t *testing.T, ethClock eth_clock.EthereumClock) p2p.P2PMa
 		MaxPeerCount:  100,
 	}, log.New(), ethClock)
 	noErr(err)
-	t.Cleanup(func() { pm.Host().Close() })
+	t.Cleanup(func() {
+		pm.Host().Close()
+		pm.UDPv5Listener().Close()
+		pm.UDPv5Listener().LocalNode().Database().Close()
+	})
 	return pm
 }
 
@@ -187,6 +191,7 @@ func testSentinelBlocksByRange(t *testing.T) {
 		Count:     blocks[len(blocks)-1].Block.Slot - blocks[0].Block.Slot + 1,
 	}
 	noErr(ssz_snappy.EncodeAndWrite(stream, req))
+	noErr(stream.CloseWrite())
 
 	code := make([]byte, 1)
 	_, err = stream.Read(code)
@@ -271,6 +276,7 @@ func testSentinelBlocksByRoots(t *testing.T) {
 	req.Append(rt)
 
 	noErr(ssz_snappy.EncodeAndWrite(stream, req))
+	noErr(stream.CloseWrite())
 
 	code := make([]byte, 1)
 	_, err = stream.Read(code)

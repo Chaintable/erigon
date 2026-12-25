@@ -27,6 +27,7 @@ import (
 	"io"
 	"math/big"
 	"math/rand"
+	"strings"
 	"testing"
 	"time"
 
@@ -40,7 +41,6 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/crypto/kzg"
-	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/empty"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -55,6 +55,8 @@ import (
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/nibbles"
 	"github.com/erigontech/erigon/execution/commitment/trie"
+	"github.com/erigontech/erigon/execution/commitment/v2/branch"
+	"github.com/erigontech/erigon/execution/commitment/v2/branchcache"
 	"github.com/erigontech/erigon/execution/execmodule"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/protocol"
@@ -64,6 +66,7 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
+	"github.com/erigontech/erigon/execution/vm/program"
 	"github.com/erigontech/erigon/node/ethconfig"
 	"github.com/erigontech/erigon/node/gointerfaces/txpoolproto"
 	"github.com/erigontech/erigon/rpc"
@@ -593,6 +596,28 @@ func TestCallBlobBaseFee(t *testing.T) {
 	}
 }
 
+func TestEthCallFullStateOverrideHidesStoredSlots(t *testing.T) {
+	contract := common.HexToAddress("0x2000")
+	// PUSH1 0; CALLDATALOAD; SLOAD; PUSH1 0; MSTORE; PUSH1 32; PUSH1 0; RETURN
+	sload := hexutil.MustDecode("0x6000355460005260206000f3")
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{
+		Config: chain.AllProtocolChanges.Copy(),
+		Alloc: types.GenesisAlloc{
+			contract: {Nonce: 1, Code: sload, Storage: map[common.Hash]common.Hash{{31: 1}: {31: 5}, {31: 2}: {31: 7}}},
+		},
+	}))
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	storage := map[common.Hash]common.Hash{{31: 1}: {31: 0x2a}}
+	overrides := &ethapi.StateOverrides{accounts.InternAddress(contract): {State: &storage}}
+	for slot, want := range map[byte]byte{1: 0x2a, 2: 0} {
+		key := common.Hash{31: slot}
+		data := hexutil.Bytes(key[:])
+		result, err := api.Call(context.Background(), ethapi.CallArgs{To: &contract, Data: &data}, nil, overrides, nil)
+		require.NoError(t, err)
+		require.Equal(t, common.Hash{31: want}, common.BytesToHash(result), "slot %d", slot)
+	}
+}
+
 func TestEthCallBlockOverridesBaseFeeAffectsGasPrice(t *testing.T) {
 	if testing.Short() {
 		t.Skip("slow test")
@@ -619,11 +644,10 @@ func TestEthCallBlockOverridesBaseFeeAffectsGasPrice(t *testing.T) {
 	require.Equal(t, "0x000000000000000000000000000000000000000000000000000000000000000c", result.String())
 }
 
-// TestEthCallNoMaterializeParity pins that suppressing the stateObject cache
-// does not change what eth_call returns. The override code writes a slot and
-// reads it back in the same call, so the read must come from this call's own
-// write and not from committed state.
-func TestEthCallNoMaterializeParity(t *testing.T) {
+// TestEthCallReadsItsOwnWrite pins that eth_call reads a slot back from its own write.
+// The override code writes a slot and reads it back in the same call, so the read must
+// come from this call's own write and not from committed state.
+func TestEthCallReadsItsOwnWrite(t *testing.T) {
 	if testing.Short() {
 		t.Skip("slow test")
 	}
@@ -634,31 +658,23 @@ func TestEthCallNoMaterializeParity(t *testing.T) {
 	writeThenRead := hexutil.Bytes(hexutil.MustDecode("0x602a60005560005460005260206000f3"))
 	storeCall := hexutil.Bytes(contractInvocationData(7))
 
-	for _, noMaterialize := range []bool{false, true} {
-		t.Run(fmt.Sprintf("noMaterialize=%v", noMaterialize), func(t *testing.T) {
-			prev := dbg.CallNoMaterialize
-			dbg.CallNoMaterialize = noMaterialize
-			defer func() { dbg.CallNoMaterialize = prev }()
+	result, err := api.Call(context.Background(), ethapi.CallArgs{
+		From: &bankAddr,
+		To:   &contractAddr,
+		Data: &writeThenRead,
+	}, nil, &ethapi.StateOverrides{
+		accounts.InternAddress(contractAddr): {Code: &writeThenRead},
+	}, nil)
+	require.NoError(t, err)
+	require.Equal(t, "0x000000000000000000000000000000000000000000000000000000000000002a", result.String())
 
-			result, err := api.Call(context.Background(), ethapi.CallArgs{
-				From: &bankAddr,
-				To:   &contractAddr,
-				Data: &writeThenRead,
-			}, nil, &ethapi.StateOverrides{
-				accounts.InternAddress(contractAddr): {Code: &writeThenRead},
-			}, nil)
-			require.NoError(t, err)
-			require.Equal(t, "0x000000000000000000000000000000000000000000000000000000000000002a", result.String())
-
-			result, err = api.Call(context.Background(), ethapi.CallArgs{
-				From: &bankAddr,
-				To:   &contractAddr,
-				Data: &storeCall,
-			}, nil, nil, nil)
-			require.NoError(t, err)
-			require.Equal(t, "0x", result.String())
-		})
-	}
+	result, err = api.Call(context.Background(), ethapi.CallArgs{
+		From: &bankAddr,
+		To:   &contractAddr,
+		Data: &storeCall,
+	}, nil, nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, "0x", result.String())
 }
 
 func newTestEthAPIWithFilters(t *testing.T, m *execmoduletester.ExecModuleTester) *APIImpl {
@@ -890,6 +906,91 @@ func TestCreateAccessListStateOverridePrecompile(t *testing.T) {
 	})
 }
 
+func TestCreateAccessListEcrecoverWarmGas(t *testing.T) {
+	config := chain.AllProtocolChanges.Copy()
+	config.BogotaTime = new(uint64)
+	m, _, bank := fundedBankGenesis(t, config)
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	owner := crypto.PubkeyToAddress(key.PublicKey)
+	hash := crypto.Keccak256Hash([]byte("access list"))
+	signature, err := crypto.Sign(hash[:], key)
+	require.NoError(t, err)
+	input := make([]byte, 128)
+	copy(input, hash[:])
+	input[63] = signature[64] + 27
+	copy(input[64:], signature[:64])
+	contract := common.HexToAddress("0x1000")
+	precompile := common.HexToAddress("0x01")
+	for _, forwardedGas := range []uint64{3_200, 6_099} {
+		t.Run(fmt.Sprint(forwardedGas), func(t *testing.T) {
+			code := hexutil.Bytes(program.New().Mstore(input, 0).
+				StaticCall(uint256.NewInt(forwardedGas), precompile, 0, 128, 32, 32).
+				Push0().Op(vm.MSTORE).Return(0, 64).Bytes())
+			overrides := &ethapi.StateOverrides{accounts.InternAddress(contract): {Code: &code}}
+			gas := hexutil.Uint64(100_000)
+			args := ethapi.CallArgs{From: &bank, To: &contract, Gas: &gas}
+			output, err := api.Call(context.Background(), args, nil, overrides, nil)
+			require.NoError(t, err)
+			require.Len(t, output, 64)
+			require.Equal(t, make([]byte, 32), []byte(output[:32]))
+
+			result, err := api.CreateAccessList(context.Background(), args, nil, overrides, nil)
+			require.NoError(t, err)
+			require.Empty(t, result.Error)
+			require.Len(t, *result.Accesslist, 1)
+			require.Equal(t, owner, (*result.Accesslist)[0].Address)
+			require.Empty(t, (*result.Accesslist)[0].StorageKeys)
+			args.AccessList = result.Accesslist
+			output, err = api.Call(context.Background(), args, nil, overrides, nil)
+			require.NoError(t, err)
+			expected := append(common.LeftPadBytes([]byte{1}, 32), common.LeftPadBytes(owner[:], 32)...)
+			require.Equal(t, expected, []byte(output))
+		})
+	}
+}
+
+func TestCreateAccessListTimeoutCoversEveryRun(t *testing.T) {
+	cfg := chain.AllProtocolChanges.Copy()
+	cfg.AmsterdamTime = nil // Amsterdam caps execution gas, and each new slot must stay affordable
+	m, _, bankAddr := fundedBankGenesis(t, cfg)
+	base := newBaseApiForTest(m)
+	base.evmCallTimeout = 200 * time.Millisecond
+	api := newEthApiForTest(base, m.DB, nil, nil)
+	api.GasCap = 10_000_000_000
+	gas := hexutil.Uint64(api.GasCap)
+	reader := common.HexToAddress("0x00000000000000000000000000000000000000cc")
+	sloadGas := hexutil.Bytes(hexutil.MustDecode("0x5a5450")) // SLOAD(GAS): every run reads a new slot
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	_, err := api.CreateAccessList(ctx, ethapi.CallArgs{From: &bankAddr, To: &reader, Gas: &gas}, nil, &ethapi.StateOverrides{
+		accounts.InternAddress(reader): {Code: &sloadGas},
+	}, nil)
+	require.ErrorContains(t, err, "execution aborted")
+	require.Less(t, time.Since(start), 10*time.Second, "the timeout must cover all runs of the request")
+}
+
+func TestCreateAccessListHonoursTheEVMTimeout(t *testing.T) {
+	cfg := chain.AllProtocolChanges.Copy()
+	cfg.AmsterdamTime = nil // Amsterdam caps execution gas, and the loop must outlast the timeout
+	m, _, bankAddr := fundedBankGenesis(t, cfg)
+	base := newBaseApiForTest(m)
+	base.evmCallTimeout = time.Second
+	api := newEthApiForTest(base, m.DB, nil, nil)
+	api.GasCap = 10_000_000_000
+	gas := hexutil.Uint64(api.GasCap)
+	loop := common.HexToAddress("0x00000000000000000000000000000000000000cd")
+	jumpToStart := hexutil.Bytes(hexutil.MustDecode("0x5b600056"))
+
+	_, err := api.CreateAccessList(context.Background(), ethapi.CallArgs{From: &bankAddr, To: &loop, Gas: &gas}, nil, &ethapi.StateOverrides{
+		accounts.InternAddress(loop): {Code: &jumpToStart},
+	}, nil)
+	require.ErrorContains(t, err, "execution aborted")
+}
+
 // Init code that reads slot 0 of the contract being created and returns that contract's
 // address, so the access list and eth_call both reveal the nonce the creation used.
 const createdAddressProbe = "0x600054503060005260206000f3"
@@ -1027,6 +1128,33 @@ func TestCreateAccessListConvergesOnCleanState(t *testing.T) {
 	require.Equal(t, single.GasUsed, converged.GasUsed)
 }
 
+// TestCreateAccessListConvergesOnExcludedAddressSlot pins that the slot of an
+// excluded address seeds the next run. The sender delegates to code that reads
+// its own slot only with enough gas left, and the slot's intrinsic cost takes
+// that gas away, so a run seeded without the slot never matches the one before.
+func TestCreateAccessListConvergesOnExcludedAddressSlot(t *testing.T) {
+	cfg := chain.AllProtocolChanges.Copy()
+	cfg.AmsterdamTime = nil // the gas threshold below assumes pre-Amsterdam access list costs
+	m, _, bankAddr := fundedBankGenesis(t, cfg)
+	base := newBaseApiForTest(m)
+	base.evmCallTimeout = 10 * time.Second
+	api := newEthApiForTest(base, m.DB, nil, nil)
+
+	target := common.HexToAddress("0x000000000000000000000000000000000000c0de")
+	readSlotIfGasAbove76800 := hexutil.Bytes(hexutil.MustDecode("0x5a62012c0010600a57005b6000545000"))
+	delegation := hexutil.Bytes(types.AddressToDelegation(accounts.InternAddress(target)))
+	gas := hexutil.Uint64(100_000)
+
+	res, err := api.CreateAccessList(context.Background(), ethapi.CallArgs{From: &bankAddr, To: &bankAddr, Gas: &gas}, nil, &ethapi.StateOverrides{
+		accounts.InternAddress(target):   {Code: &readSlotIfGasAbove76800},
+		accounts.InternAddress(bankAddr): {Code: &delegation},
+	}, nil)
+	require.NoError(t, err)
+	require.Empty(t, res.Error)
+	require.Equal(t, types.AccessList{{Address: bankAddr, StorageKeys: []common.Hash{{}}}}, *res.Accesslist)
+	require.Equal(t, hexutil.Uint64(0x62e9), res.GasUsed)
+}
+
 func TestEthCallNonCanonical(t *testing.T) {
 	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
 	stateCache := kvcache.New(kvcache.DefaultCoherentConfig)
@@ -1065,10 +1193,63 @@ func TestEthCallToPrunedBlock(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func runCommitmentV3Tests(t *testing.T, test func(*testing.T, bool)) {
+	t.Helper()
+	for _, tc := range []struct {
+		name string
+		v3   bool
+	}{
+		{name: "v3-off", v3: false},
+		{name: "v3-on", v3: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Cleanup(statecfg.SetCommitmentV3(tc.v3))
+			test(t, tc.v3)
+		})
+	}
+}
+
+func requireCommitmentVariant(t *testing.T, m *execmoduletester.ExecModuleTester, wantV3 bool) {
+	t.Helper()
+	tx, err := m.DB.BeginTemporalRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	domains, err := execctx.NewSharedDomains(t.Context(), tx, log.New())
+	require.NoError(t, err)
+	defer domains.Close()
+
+	wantVariant := commitment.VariantHexPatriciaTrie
+	wantKey := commitment.KeyCommitmentState
+	otherKey := commitment.KeyCommitmentV3State
+	if wantV3 {
+		wantVariant = commitment.VariantCommitmentV3
+		wantKey, otherKey = otherKey, wantKey
+	}
+	require.Equal(t, wantVariant, domains.GetCommitmentCtx().Trie().Variant())
+	state, _, err := tx.GetLatest(kv.CommitmentDomain, wantKey, kv.GetLatestOptions{})
+	require.NoError(t, err)
+	require.NotEmpty(t, state)
+	otherState, _, err := tx.GetLatest(kv.CommitmentDomain, otherKey, kv.GetLatestOptions{})
+	require.NoError(t, err)
+	require.Empty(t, otherState)
+	if wantV3 {
+		_, _, _, err = commitment.DecodeCommitmentV3State(state)
+		require.NoError(t, err)
+	}
+}
+
 func TestGetProof(t *testing.T) {
+	runCommitmentV3Tests(t, testGetProof)
+}
+
+func testGetProof(t *testing.T, v3 bool) {
 	maxGetProofRewindBlockCount := 1      // Note, this is unsafe for parallel tests, but, this test is the only consumer for now
 	statecfg.EnableHistoricalCommitment() // enable commitment history to test historical proofs
 	m, bankAddr, contractAddr, receiverAddress := chainWithDeployedContract(t)
+	require.NoError(t, m.DB.Update(context.Background(), func(tx kv.RwTx) error {
+		return rawdb.WriteDBCommitmentHistoryEnabled(tx, true)
+	}))
+	requireCommitmentVariant(t, m, v3)
 	cfg := &rpccfg.EthApiConfig{
 		GasCap:                      5000000,
 		FeeCap:                      ethconfig.Defaults.RPCTxFeeCap,
@@ -1227,6 +1408,22 @@ func TestGetProof(t *testing.T) {
 	}
 }
 
+func TestGetProofHistoricalCommitmentV3(t *testing.T) {
+	m, testChain := newV3HistoryTestExecModule(t)
+	require.NoError(t, m.InsertChain(testChain))
+	requireCommitmentVariant(t, m, true)
+
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	const blockNum = 2
+	proof, err := api.GetProof(context.Background(), m.Address, nil, bnhPtr(rpc.BlockNumberOrHashWithNumber(blockNum)))
+	require.NoError(t, err)
+	require.NotNil(t, proof)
+	require.NotEmpty(t, proof.AccountProof)
+	require.NotZero(t, (*uint256.Int)(proof.Balance).Uint64())
+
+	require.NoError(t, trie.VerifyAccountProof(testChain.Blocks[blockNum-1].Root(), proof))
+}
+
 type missingHeaderBlockReader struct {
 	dbservices.FullBlockReader
 }
@@ -1236,6 +1433,10 @@ func (missingHeaderBlockReader) HeaderByNumber(context.Context, kv.Getter, uint6
 }
 
 func TestGetProofMissingHeader(t *testing.T) {
+	runCommitmentV3Tests(t, testGetProofMissingHeader)
+}
+
+func testGetProofMissingHeader(t *testing.T, v3 bool) {
 	previousSchema := statecfg.Schema
 	statecfg.EnableHistoricalCommitment()
 	t.Cleanup(func() {
@@ -1243,6 +1444,7 @@ func TestGetProofMissingHeader(t *testing.T) {
 	})
 
 	m, bankAddr, _, _ := chainWithDeployedContract(t)
+	requireCommitmentVariant(t, m, v3)
 	base := newBaseApiForTest(m)
 	base._blockReader = missingHeaderBlockReader{FullBlockReader: base._blockReader}
 	api := newEthApiForTest(base, m.DB, nil, nil)
@@ -1258,6 +1460,10 @@ func TestGetProofMissingHeader(t *testing.T) {
 }
 
 func TestGetProofPinsReadSnapshot(t *testing.T) {
+	runCommitmentV3Tests(t, testGetProofPinsReadSnapshot)
+}
+
+func testGetProofPinsReadSnapshot(t *testing.T, v3 bool) {
 	previousSchema := statecfg.Schema
 	statecfg.EnableHistoricalCommitment()
 	t.Cleanup(func() {
@@ -1265,6 +1471,7 @@ func TestGetProofPinsReadSnapshot(t *testing.T) {
 	})
 
 	m, _, contractAddress, _ := chainWithDeployedContract(t)
+	requireCommitmentVariant(t, m, v3)
 
 	roTx, err := m.DB.BeginTemporalRo(m.Ctx)
 	require.NoError(t, err)
@@ -1301,6 +1508,10 @@ func TestGetProofPinsReadSnapshot(t *testing.T) {
 }
 
 func TestGetProofIgnoresNewerSharedBranchCache(t *testing.T) {
+	runCommitmentV3Tests(t, testGetProofIgnoresNewerSharedBranchCache)
+}
+
+func testGetProofIgnoresNewerSharedBranchCache(t *testing.T, v3 bool) {
 	previousSchema := statecfg.Schema
 	statecfg.EnableHistoricalCommitment()
 	t.Cleanup(func() {
@@ -1308,11 +1519,12 @@ func TestGetProofIgnoresNewerSharedBranchCache(t *testing.T) {
 	})
 
 	m, _, contractAddress, _ := chainWithDeployedContract(t)
+	requireCommitmentVariant(t, m, v3)
 	roTx, err := m.DB.BeginTemporalRo(m.Ctx)
 	require.NoError(t, err)
 	defer roTx.Rollback()
 
-	provider, ok := roTx.AggTx().(commitment.BranchCacheProvider)
+	provider, ok := roTx.AggTx().(branchcache.BranchCacheProvider)
 	require.True(t, ok)
 	branchCache := provider.BranchCache()
 	require.NotNil(t, branchCache)
@@ -1322,7 +1534,7 @@ func TestGetProofIgnoresNewerSharedBranchCache(t *testing.T) {
 	rootKey := nibbles.HexToCompact(nil)
 	_, snapshotTxNum, err := rawdbv3.TxNums.Last(roTx)
 	require.NoError(t, err)
-	newerRootBranch := make(commitment.BranchData, 4)
+	newerRootBranch := make(branch.BranchData, 4)
 	branchCache.Put(rootKey, newerRootBranch, 0, snapshotTxNum+1)
 	cachedRootBranch, _, ok := branchCache.Get(rootKey)
 	require.True(t, ok)
@@ -1345,13 +1557,21 @@ func TestGetProofIgnoresNewerSharedBranchCache(t *testing.T) {
 }
 
 func TestGetProofGenesisPrunedCommitmentHistory(t *testing.T) {
+	runCommitmentV3Tests(t, testGetProofGenesisPrunedCommitmentHistory)
+}
+
+func testGetProofGenesisPrunedCommitmentHistory(t *testing.T, v3 bool) {
+	previousSchema := statecfg.Schema
 	statecfg.EnableHistoricalCommitment()
+	t.Cleanup(func() { statecfg.Schema = previousSchema })
 	m, bankAddr, _, _ := chainWithDeployedContract(t)
+	requireCommitmentVariant(t, m, v3)
 
 	ctx := context.Background()
 	tx, err := m.DB.BeginRw(ctx)
 	require.NoError(t, err)
 	defer tx.Rollback()
+	require.NoError(t, rawdb.WriteDBCommitmentHistoryEnabled(tx, true))
 	pruneTo, err := m.BlockReader.TxnumReader().Min(ctx, tx, 3)
 	require.NoError(t, err)
 	c, err := tx.RwCursorDupSort(kv.TblCommitmentHistoryKeys)
@@ -1370,7 +1590,82 @@ func TestGetProofGenesisPrunedCommitmentHistory(t *testing.T) {
 
 	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
 	proof, err := api.GetProof(ctx, bankAddr, nil, bnhPtr(rpc.BlockNumberOrHashWithNumber(0)))
+	requirePrunedProofError(t, err)
+	require.Nil(t, proof)
+
+	caps, err := api.Capabilities(ctx)
+	require.NoError(t, err)
+	require.Zero(t, uint64(*caps.State.OldestBlock), "ordinary state history is still retained")
+	require.False(t, caps.StateProofs.Disabled)
+	oldest := uint64(*caps.StateProofs.OldestBlock)
+	require.Positive(t, oldest, "proofs must not advertise pruned commitment history")
+	proof, err = api.GetProof(ctx, bankAddr, nil, bnhPtr(rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(oldest))))
+	require.NoError(t, err, "the advertised proof boundary must be readable")
+	require.NotNil(t, proof)
+	_, err = api.GetProof(ctx, bankAddr, nil, bnhPtr(rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(oldest-1))))
+	requirePrunedProofError(t, err)
+}
+
+func requirePrunedProofError(t *testing.T, err error) {
+	t.Helper()
 	require.ErrorIs(t, err, state.ErrPruned)
+	var coded rpc.Error
+	require.ErrorAs(t, err, &coded)
+	require.Equal(t, 4444, coded.ErrorCode())
+
+	encoded, err := json.Marshal(rpc.NewJsonErrorFromErr(err))
+	require.NoError(t, err)
+	var wire map[string]any
+	require.NoError(t, json.Unmarshal(encoded, &wire))
+	require.InDelta(t, 4444, wire["code"], 0)
+	require.NotContains(t, wire, "data")
+}
+
+func TestGetProofWithoutCommitmentHistory(t *testing.T) {
+	runCommitmentV3Tests(t, testGetProofWithoutCommitmentHistory)
+}
+
+func testGetProofWithoutCommitmentHistory(t *testing.T, v3 bool) {
+	m, bankAddr, _, _ := chainWithDeployedContract(t)
+	requireCommitmentVariant(t, m, v3)
+	ctx := context.Background()
+	require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
+		return rawdb.WriteDBCommitmentHistoryEnabled(tx, false)
+	}))
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+
+	proof, err := api.GetProof(ctx, bankAddr, nil, bnhPtr(rpc.BlockNumberOrHashWithNumber(1)))
+	requirePrunedProofError(t, err)
+	require.Nil(t, proof)
+
+	proof, err = api.GetProof(ctx, bankAddr, nil, bnhPtr(rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)))
+	require.NoError(t, err)
+	require.NotNil(t, proof)
+}
+
+func TestGetProofCommitmentNotAtRequestedBlock(t *testing.T) {
+	runCommitmentV3Tests(t, testGetProofCommitmentNotAtRequestedBlock)
+}
+
+func testGetProofCommitmentNotAtRequestedBlock(t *testing.T, v3 bool) {
+	previousSchema := statecfg.Schema
+	t.Cleanup(func() { statecfg.Schema = previousSchema })
+	cfg := statecfg.Schema.CommitmentDomain
+	cfg.Hist.HistoryDisabled = true
+	cfg.Hist.SnapshotsDisabled = true
+	statecfg.Schema.CommitmentDomain = cfg
+
+	m, bankAddr, _, _ := chainWithDeployedContract(t)
+	requireCommitmentVariant(t, m, v3)
+	ctx := context.Background()
+	require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
+		return rawdb.WriteDBCommitmentHistoryEnabled(tx, true)
+	}))
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+
+	proof, err := api.GetProof(ctx, bankAddr, nil, bnhPtr(rpc.BlockNumberOrHashWithNumber(1)))
+	requirePrunedProofError(t, err)
+	require.ErrorContains(t, err, "commitment trie for block 1")
 	require.Nil(t, proof)
 }
 
@@ -1403,17 +1698,65 @@ func TestGetProofStorageKeyEncoding(t *testing.T) {
 	}
 }
 
+// Odd-length keys are read as if left-padded with a zero digit; every other input decodes,
+// or fails, exactly as it does for []hexutil.Bytes.
+func TestStorageKeysUnmarshalJSON(t *testing.T) {
+	t.Parallel()
+
+	slotOne := common.BytesToHash([]byte{0x01})
+	hashKey := hexutil.Bytes(slotOne[:])
+	tests := []struct {
+		name  string
+		input string
+		want  StorageKeys
+	}{
+		{"empty list", `[]`, StorageKeys{}},
+		{"empty key", `["0x"]`, StorageKeys{{}}},
+		{"odd length", `["0x0","0x1","0xabc","0X1"]`, StorageKeys{{0x00}, {0x01}, {0x0a, 0xbc}, {0x01}}},
+		{"odd length keeps leading zeros", `["0x001"]`, StorageKeys{{0x00, 0x01}}},
+		{"even length", `["0x01","0x0abc"]`, StorageKeys{{0x01}, {0x0a, 0xbc}}},
+		{"63 digits", `["0x` + strings.Repeat("0", 62) + `1"]`, StorageKeys{hashKey}},
+		{"64 digits", `["0x` + strings.Repeat("0", 63) + `1"]`, StorageKeys{hashKey}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var got StorageKeys
+			require.NoError(t, json.Unmarshal([]byte(tt.input), &got))
+			require.Equal(t, tt.want, got)
+		})
+	}
+
+	for _, input := range []string{`["01"]`, `["0x01","01"]`, `["0xg1"]`, `["0x1g"]`, `[1]`, `[null]`} {
+		t.Run("error "+input, func(t *testing.T) {
+			t.Parallel()
+			var want []hexutil.Bytes
+			wantErr := json.Unmarshal([]byte(input), &want)
+			require.Error(t, wantErr)
+			var got StorageKeys
+			require.EqualError(t, json.Unmarshal([]byte(input), &got), wantErr.Error())
+		})
+	}
+}
+
 // TestGetProofRequestShapes covers the shapes eth_getProof must honour: the account
 // fields for each account shape, the block parameter forms execution-apis allows, and
 // the storage-key list rules.
 func TestGetProofRequestShapes(t *testing.T) {
+	runCommitmentV3Tests(t, testGetProofRequestShapes)
+}
+
+func testGetProofRequestShapes(t *testing.T, v3 bool) {
 	previousSchema := statecfg.Schema
 	statecfg.EnableHistoricalCommitment()
 	t.Cleanup(func() { statecfg.Schema = previousSchema })
 
 	m, bankAddr, contractAddr, _ := chainWithDeployedContract(t)
-	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
 	ctx := context.Background()
+	require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
+		return rawdb.WriteDBCommitmentHistoryEnabled(tx, true)
+	}))
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
 	head := bnhPtr(rpc.BlockNumberOrHashWithNumber(6))
 
 	key := func(b byte) hexutil.Bytes {
@@ -1508,6 +1851,15 @@ func TestGetProofRequestShapes(t *testing.T) {
 		require.Nil(t, proof)
 	})
 
+	t.Run("non-canonical hash", func(t *testing.T) {
+		side := writeNonCanonicalTestBlock(t, m)
+		for _, requireCanonical := range []bool{true, false} {
+			proof, err := api.GetProof(ctx, bankAddr, nil, bnhPtr(rpc.BlockNumberOrHashWithHash(side.Hash(), requireCanonical)))
+			require.ErrorAs(t, err, &rpchelper.NonCanonicalHashError{}, "requireCanonical=%v", requireCanonical)
+			require.Nil(t, proof)
+		}
+	})
+
 	t.Run("too many keys", func(t *testing.T) {
 		proof, err := api.GetProof(ctx, contractAddr, make([]hexutil.Bytes, maxGetProofKeys+1), head)
 		require.Nil(t, proof)
@@ -1535,17 +1887,39 @@ func TestGetProofRequestShapes(t *testing.T) {
 		}
 		require.Equal(t, proof.StorageProof[0], proof.StorageProof[2])
 	})
+
+	t.Run("odd-length keys match their even-length form", func(t *testing.T) {
+		server := rpc.NewServer(50, false, false, true, log.New(), 100)
+		require.NoError(t, server.RegisterName("eth", EthAPI(api)))
+		client := rpc.DialInProc(server, log.New())
+		t.Cleanup(func() { client.Close(); server.Stop() })
+
+		getProof := func(keys ...string) string {
+			var res json.RawMessage
+			require.NoError(t, client.CallContext(ctx, &res, "eth_getProof", contractAddr, keys, "0x6"))
+			return string(res)
+		}
+		zeros := strings.Repeat("0", 62)
+		require.JSONEq(t,
+			getProof("0x00", "0x04", "0x08", "0x0a", "0x0"+zeros+"4"),
+			getProof("0x0", "0x4", "0x8", "0xa", "0x"+zeros+"4"))
+	})
 }
 
 // TestGetProofJSONShape pins the wire format the execution-apis fixtures require: an
 // empty storage-key list serializes as an array rather than null, and a short key is
 // echoed minimized next to a zero value.
 func TestGetProofJSONShape(t *testing.T) {
+	runCommitmentV3Tests(t, testGetProofJSONShape)
+}
+
+func testGetProofJSONShape(t *testing.T, v3 bool) {
 	previousSchema := statecfg.Schema
 	statecfg.EnableHistoricalCommitment()
 	t.Cleanup(func() { statecfg.Schema = previousSchema })
 
 	m, bankAddr, _, _ := chainWithDeployedContract(t)
+	requireCommitmentVariant(t, m, v3)
 	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
 	ctx := context.Background()
 	head := bnhPtr(rpc.BlockNumberOrHashWithNumber(6))
@@ -2507,6 +2881,10 @@ func TestCreateAccessListPreBerlin(t *testing.T) {
 }
 
 func TestGetProofSystemContractSlotMatchesProof(t *testing.T) {
+	runCommitmentV3Tests(t, testGetProofSystemContractSlotMatchesProof)
+}
+
+func testGetProofSystemContractSlotMatchesProof(t *testing.T, v3 bool) {
 	previousSchema := statecfg.Schema
 	statecfg.EnableHistoricalCommitment()
 	t.Cleanup(func() { statecfg.Schema = previousSchema })
@@ -2522,7 +2900,11 @@ func TestGetProofSystemContractSlotMatchesProof(t *testing.T) {
 	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(gspec))
 	ch, err := m.GenerateChain(3, func(int, *blockgen.BlockGen) {})
 	require.NoError(t, err)
+	require.NoError(t, m.DB.Update(context.Background(), func(tx kv.RwTx) error {
+		return rawdb.WriteDBCommitmentHistoryEnabled(tx, true)
+	}))
 	require.NoError(t, m.InsertChain(ch))
+	requireCommitmentVariant(t, m, v3)
 	api := NewEthAPI(newBaseApiForTest(m), m.DB, nil, nil, nil, &rpccfg.EthApiConfig{GasCap: 5000000}, log.New())
 
 	const bn = 2
@@ -2656,7 +3038,7 @@ func TestExecutionGasCapAmsterdam(t *testing.T) {
 	})
 	t.Run("trace_call", func(t *testing.T) {
 		api := NewTraceAPI(newBaseApiForTest(m), m.DB, &rpccfg.TraceApiConfig{GasCap: gasCap})
-		res, err := api.Call(ctx, TraceCallParam{From: &bank, To: &contract, Gas: &gas}, []string{TraceTypeTrace}, &latest, nil)
+		res, err := api.Call(ctx, TraceCallParam{From: &bank, To: &contract, Gas: &gas}, []string{TraceTypeTrace}, &latest, nil, nil)
 		require.NoError(t, err)
 		requireGasLeft(t, res.Output)
 	})
@@ -2718,4 +3100,49 @@ func TestSimulateGasLimitAmsterdam(t *testing.T) {
 	var rpcErr rpc.Error
 	require.ErrorAs(t, err, &rpcErr)
 	require.Equal(t, rpc.ErrCodeBlockGasLimitReached, rpcErr.ErrorCode())
+}
+
+// An explicit gas of 0 is a gas limit like any other: only a missing gas falls back to --rpc.gascap.
+func TestCallGasDefaultsOnlyWhenMissing(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	to := common.HexToAddress("0x000000000000000000000000000000000000dead")
+	txIndex := -1
+	stateCtx := StateContext{BlockNumber: rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber), TransactionIndex: &txIndex}
+	bundles := func(args ethapi.CallArgs) []Bundle { return []Bundle{{Transactions: []ethapi.CallArgs{args}}} }
+	calls := func(gasCap uint64) map[string]func(ethapi.CallArgs) error {
+		debugApi := NewPrivateDebugAPI(newBaseApiForTest(m), m.DB, nil, &rpccfg.DebugApiConfig{GasCap: gasCap})
+		graphqlApi := NewGraphQLAPI(newBaseApiForTest(m), m.DB, nil, nil, &rpccfg.GraphQLApiConfig{GasCap: gasCap})
+		return map[string]func(ethapi.CallArgs) error{
+			"debug_traceCallMany": func(args ethapi.CallArgs) error {
+				return debugApi.TraceCallMany(m.Ctx, bundles(args), stateCtx, nil, jsonstream.New(&bytes.Buffer{}))
+			},
+			"graphql": func(args ethapi.CallArgs) error {
+				_, err := graphqlApi.Call(m.Ctx, rpc.LatestBlockNumber, args)
+				return err
+			},
+		}
+	}
+	ethApi := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	withGasCap := calls(rpccfg.DefaultGasCap)
+	withGasCap["eth_call"] = func(args ethapi.CallArgs) error {
+		_, err := ethApi.Call(m.Ctx, args, nil, nil, nil)
+		return err
+	}
+	withGasCap["eth_callMany"] = func(args ethapi.CallArgs) error {
+		_, err := ethApi.CallMany(m.Ctx, bundles(args), stateCtx, nil, nil)
+		return err
+	}
+	zero := hexutil.Uint64(0)
+	for name, call := range withGasCap {
+		t.Run(name, func(t *testing.T) {
+			require.ErrorIs(t, call(ethapi.CallArgs{To: &to, Gas: &zero}), protocol.ErrIntrinsicGas)
+			require.NoError(t, call(ethapi.CallArgs{To: &to}))
+		})
+	}
+	// The eth namespace turns --rpc.gascap=0 into no cap when it starts; these two get the flag as it is.
+	for name, call := range calls(0) {
+		t.Run(name+"/no gas cap", func(t *testing.T) {
+			require.NoError(t, call(ethapi.CallArgs{To: &to}))
+		})
+	}
 }

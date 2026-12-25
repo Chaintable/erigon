@@ -2,7 +2,6 @@ package handlers
 
 import (
 	"bytes"
-	"os"
 	"testing"
 	"time"
 
@@ -17,25 +16,6 @@ import (
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/stretchr/testify/require"
 )
-
-type envelopeHandlerStream struct {
-	network.Stream
-	request  *bytes.Reader
-	response bytes.Buffer
-	conn     network.Conn
-	protocol protocol.ID
-	expired  bool
-}
-
-func (s *envelopeHandlerStream) Read(p []byte) (int, error) { return s.request.Read(p) }
-func (s *envelopeHandlerStream) Write(p []byte) (int, error) {
-	if s.expired {
-		return 0, os.ErrDeadlineExceeded
-	}
-	return s.response.Write(p)
-}
-func (s *envelopeHandlerStream) Conn() network.Conn    { return s.conn }
-func (s *envelopeHandlerStream) Protocol() protocol.ID { return s.protocol }
 
 func newHandlerTestStream(t *testing.T, proto string, request ssz.EncodableSSZ) *envelopeHandlerStream {
 	t.Helper()

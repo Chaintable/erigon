@@ -44,13 +44,22 @@ import (
 var LatestFinalizedStateFileName = "finalized.ssz_snappy"
 
 type CaplinConfig struct {
+	AcceptAttesterSlashings bool
 	// Archive related config
 	ArchiveBlocks             bool
 	ArchiveBlobs              bool
 	ArchiveStates             bool
 	ImmediateBlobsBackfilling bool
 	BlobPruningDisabled       bool
-	SnapshotGenerationEnabled bool
+	// BlobsArchiveFromSlot bounds ArchiveBlobs: blob sidecars are kept from the lower of this
+	// slot and the spec serving-window floor, and dropped below it. Zero keeps the whole
+	// history since Deneb.
+	BlobsArchiveFromSlot uint64
+	// BlobsBackfillEndpoints are beacon API endpoints the blob backfill asks for a block's blobs before peers;
+	// BlobsBackfillEndpointWorkers bounds the missing KZG proofs computed at a time, and twice as many blocks are fetched.
+	BlobsBackfillEndpoints       []string
+	BlobsBackfillEndpointWorkers int
+	SnapshotGenerationEnabled    bool
 	// ColumnKeepSlots is the number of slots to keep PeerDAS data column sidecars.
 	// Zero resolves to the active chain's spec window, MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS *
 	// SLOTS_PER_EPOCH, which differs per chain because SLOTS_PER_EPOCH does.
@@ -115,6 +124,16 @@ func (c CaplinConfig) IsDevnet() bool {
 	return c.CustomConfigPath != "" || c.CustomGenesisStatePath != "" || c.DevValidatorSeed != ""
 }
 
+// SnapshotBlobsFromSlot is the cutoff for filtering blob snapshot downloads. The download filter
+// sizes the serving window from the built-in config of the chain, so a custom beacon config,
+// whose window may be longer, downloads every blob segment and leaves the cut to pruning.
+func (c CaplinConfig) SnapshotBlobsFromSlot() uint64 {
+	if c.IsDevnet() {
+		return 0
+	}
+	return c.BlobsArchiveFromSlot
+}
+
 func (c CaplinConfig) HaveInvalidDevnetParams() bool {
 	return c.CustomConfigPath == "" || c.CustomGenesisStatePath == ""
 }
@@ -130,6 +149,23 @@ func (c CaplinConfig) ApplyNetworkOverrides(networkConfig *NetworkConfig) {
 
 func (c CaplinConfig) RelayUrlExist() bool {
 	return c.MevRelayUrl != ""
+}
+
+func MinBlobRetentionFloor(fromSlot, serveFloor uint64) uint64 {
+	return min(fromSlot, serveFloor)
+}
+
+// BlobRetentionFloor returns the lowest slot whose blob sidecars are kept at currentSlot.
+// A bounded archive never drops below the spec serving window.
+func (c CaplinConfig) BlobRetentionFloor(beaconCfg *BeaconChainConfig, currentSlot uint64) uint64 {
+	if c.BlobPruningDisabled {
+		return 0
+	}
+	serveFloor := beaconCfg.BlobSidecarServeRangeStartSlot(currentSlot)
+	if c.ArchiveBlobs {
+		return MinBlobRetentionFloor(c.BlobsArchiveFromSlot, serveFloor)
+	}
+	return serveFloor
 }
 
 type NetworkType int
@@ -552,10 +588,11 @@ type BeaconChainConfig struct {
 	MaxRequestBlobSidecarsElectra    uint64     `yaml:"MAX_REQUEST_BLOB_SIDECARS_ELECTRA" spec:"true" json:"MAX_REQUEST_BLOB_SIDECARS_ELECTRA,string"`         // MaxRequestBlobSidecarsElectra defines the maximum number of blob sidecars to request in Electra.
 	MaxRequestBlocks                 uint64     `yaml:"MAX_REQUEST_BLOCKS" spec:"true" json:"MAX_REQUEST_BLOCKS,string"`                                       // Maximum number of blocks in a single request
 	MaxRequestBlocksDeneb            uint64     `yaml:"MAX_REQUEST_BLOCKS_DENEB" spec:"true" json:"MAX_REQUEST_BLOCKS_DENEB,string"`                           // Maximum number of blocks in a single request
-	MaxRequestPayloads               uint64     `yaml:"MAX_REQUEST_PAYLOADS" spec:"true" json:"MAX_REQUEST_PAYLOADS,string"`                                   // Maximum number of execution payload envelopes in a single request
-	MaxTransactionsPerPayload        uint64     `yaml:"MAX_TRANSACTIONS_PER_PAYLOAD" spec:"true" json:"MAX_TRANSACTIONS_PER_PAYLOAD,string"`                   // MaxTransactionsPerPayload defines the maximum number of transactions in a single payload.
-	SubnetsPerNode                   uint64     `yaml:"SUBNETS_PER_NODE" spec:"true" json:"SUBNETS_PER_NODE,string"`                                           // SubnetsPerNode defines the number of subnets a node can subscribe to.
-	VersionedHashVersionKzg          ConfigByte `yaml:"VERSIONED_HASH_VERSION_KZG" spec:"true" json:"VERSIONED_HASH_VERSION_KZG"`                              // VersionedHashVersionKzg is the version of the versioned hash used in KZG commitments.
+	MinTransactionGas                uint64     `yaml:"MIN_TRANSACTION_GAS" spec:"true" json:"MIN_TRANSACTION_GAS,string"`
+	MaxRequestPayloads               uint64     `yaml:"MAX_REQUEST_PAYLOADS" spec:"true" json:"MAX_REQUEST_PAYLOADS,string"`                 // Maximum number of execution payload envelopes in a single request
+	MaxTransactionsPerPayload        uint64     `yaml:"MAX_TRANSACTIONS_PER_PAYLOAD" spec:"true" json:"MAX_TRANSACTIONS_PER_PAYLOAD,string"` // MaxTransactionsPerPayload defines the maximum number of transactions in a single payload.
+	SubnetsPerNode                   uint64     `yaml:"SUBNETS_PER_NODE" spec:"true" json:"SUBNETS_PER_NODE,string"`                         // SubnetsPerNode defines the number of subnets a node can subscribe to.
+	VersionedHashVersionKzg          ConfigByte `yaml:"VERSIONED_HASH_VERSION_KZG" spec:"true" json:"VERSIONED_HASH_VERSION_KZG"`            // VersionedHashVersionKzg is the version of the versioned hash used in KZG commitments.
 
 	// Gwei value constants.
 	MinDepositAmount           uint64 `yaml:"MIN_DEPOSIT_AMOUNT" spec:"true" json:"MIN_DEPOSIT_AMOUNT,string"`                       // MinDepositAmount is the minimum amount of Gwei a validator can send to the deposit contract at once (lower amounts will be reverted).
@@ -814,6 +851,11 @@ func (b *BeaconChainConfig) GetBlobParameters(epoch uint64) BlobParameters {
 	}
 }
 
+// AttesterSlashingsDisabled implements EIP-8560, which ends at Izar; the config has no Izar fork yet.
+func (b *BeaconChainConfig) AttesterSlashingsDisabled(slot uint64) bool {
+	return slot/b.SlotsPerEpoch >= b.GloasForkEpoch
+}
+
 func (b *BeaconChainConfig) GetScheduledGasLimit(epoch uint64) (uint64, bool) {
 	if epoch < b.GloasForkEpoch {
 		return 0, false
@@ -918,8 +960,10 @@ func (b *BeaconChainConfig) AttestationDueMs(gloas bool) uint64 {
 	return b.BpsToMs(b.AttestationDueBps)
 }
 
+// BpsToMs converts a fraction of a slot in basis points to the nearest millisecond.
+// A half millisecond rounds up.
 func (b *BeaconChainConfig) BpsToMs(bps uint64) uint64 {
-	return b.SecondsPerSlot * bps / (BpsFactor / 1000)
+	return (b.SecondsPerSlot*bps*1000 + BpsFactor/2) / BpsFactor
 }
 
 // PayloadAttestationDueMs returns the Gloas PTC deadline in milliseconds from slot start.
@@ -991,6 +1035,7 @@ var MainnetBeaconConfig BeaconChainConfig = BeaconChainConfig{
 	MaxRequestBlocks:                 1024,
 	MaxRequestBlocksDeneb:            128,
 	MaxRequestPayloads:               128,
+	MinTransactionGas:                4096,
 	MaxTransactionsPerPayload:        MaxTransactionsPerPayloadDefault,
 	SubnetsPerNode:                   2,
 	VersionedHashVersionKzg:          ConfigByte(1),
@@ -1240,6 +1285,10 @@ var MainnetBeaconConfig BeaconChainConfig = BeaconChainConfig{
 
 func mainnetConfig() BeaconChainConfig {
 	cfg := MainnetBeaconConfig
+	cfg.GloasForkEpoch = 505600
+	cfg.GasLimitSchedule = []GasLimitScheduleEntry{
+		{Epoch: cfg.GloasForkEpoch, GasLimit: 200_000_000},
+	}
 	cfg.InitializeForkSchedule()
 	return cfg
 }
@@ -1264,6 +1313,8 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 	}
 
 	// setup beacon chain config
+	beaconCfg.GasLimitSchedule = nil
+	beaconCfg.GloasForkEpoch = math.MaxUint64
 	if err := yaml.Unmarshal(b, &beaconCfg); err != nil {
 		return BeaconChainConfig{}, NetworkConfig{}, err
 	}
@@ -1298,6 +1349,9 @@ func CustomConfig(configFile string) (BeaconChainConfig, NetworkConfig, error) {
 	}
 	if beaconCfg.MaxCommitteesPerSlot > MaxSupportedCommitteesPerSlot {
 		return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("MAX_COMMITTEES_PER_SLOT exceeds supported limit: %d > %d", beaconCfg.MaxCommitteesPerSlot, MaxSupportedCommitteesPerSlot)
+	}
+	if beaconCfg.MaxValidatorsPerCommittee > MaxSupportedValidatorsPerCommittee {
+		return BeaconChainConfig{}, NetworkConfig{}, fmt.Errorf("MAX_VALIDATORS_PER_COMMITTEE exceeds supported limit: %d > %d", beaconCfg.MaxValidatorsPerCommittee, uint64(MaxSupportedValidatorsPerCommittee))
 	}
 
 	// setup network config
@@ -1422,6 +1476,8 @@ func hoodiConfig() BeaconChainConfig {
 	cfg.ElectraForkVersion = 0x60000910
 	cfg.FuluForkEpoch = 50688
 	cfg.FuluForkVersion = 0x70000910
+	cfg.GloasForkEpoch = 143616
+	cfg.GloasForkVersion = 0x80000910
 	cfg.TerminalTotalDifficulty = "0"
 	cfg.TerminalBlockHash = [32]byte{}
 	cfg.TerminalBlockHashActivationEpoch = math.MaxUint64
@@ -1441,6 +1497,9 @@ func hoodiConfig() BeaconChainConfig {
 	cfg.BlobSchedule = []BlobParameters{
 		{52480, 15},
 		{54016, 21},
+	}
+	cfg.GasLimitSchedule = []GasLimitScheduleEntry{
+		{Epoch: cfg.GloasForkEpoch, GasLimit: 200_000_000},
 	}
 
 	cfg.InitializeForkSchedule()
@@ -1557,6 +1616,7 @@ func gnosisConfig() BeaconChainConfig {
 func chiadoConfig() BeaconChainConfig {
 	cfg := MainnetBeaconConfig
 	cfg.PresetBase = "gnosis"
+	cfg.MaxPendingPartialsPerWithdrawalsSweep = 6
 	cfg.MinGenesisTime = 1665396000
 	cfg.MinGenesisActiveValidatorCount = 6000
 	cfg.GenesisDelay = 300
@@ -1808,9 +1868,9 @@ func GetConfigsByNetworkName(net string) (*NetworkConfig, *BeaconChainConfig, Ne
 		networkCfg, beaconCfg := GetConfigsByNetwork(chainspec.HoodiChainID)
 		return networkCfg, beaconCfg, chainspec.HoodiChainID, nil
 	case networkname.Bloatnet:
-		// Bloatnet uses mainnet CL config but on isolated network
-		networkCfg, beaconCfg := GetConfigsByNetwork(chainspec.MainnetChainID)
-		return networkCfg, beaconCfg, chainspec.MainnetChainID, nil
+		// Bloatnet shares mainnet's chain ID but has its own genesis and fork schedule.
+		networkCfg, beaconCfg := GetConfigsByNetwork(chainspec.BloatnetNetworkID)
+		return networkCfg, beaconCfg, chainspec.BloatnetNetworkID, nil
 	default:
 		return nil, nil, chainspec.MainnetChainID, errors.New("chain not found")
 	}

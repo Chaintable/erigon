@@ -20,9 +20,8 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"os/signal"
+	"slices"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/OffchainLabs/go-bitfield"
@@ -76,6 +75,7 @@ type Sentinel struct {
 	logger             log.Logger
 	forkChoiceReader   forkchoice.ForkChoiceStorageReader
 	pidToEnr           sync.Map
+	staticPeers        map[peer.ID]struct{} // never evicted as idle
 	pidToEnodeId       sync.Map
 	ethClock           eth_clock.EthereumClock
 	peerDasStateReader peerdasstate.PeerDasStateReader
@@ -140,7 +140,6 @@ func New(
 		Bootnodes:  enodes,
 	}
 
-	signal.Reset(syscall.SIGINT)
 	s.peers = peers.NewPool(s.p2p.Host())
 	s.p2p.SetDialPolicy(s.peers.Dialable)
 
@@ -175,7 +174,7 @@ func (s *Sentinel) Start() (*enode.LocalNode, error) {
 		s.p2p.Host(),
 		s.cfg.NetworkConfig,
 		s.p2p.UDPv5Listener().LocalNode(),
-		s.cfg.BeaconConfig, s.ethClock, s.handshaker, s.forkChoiceReader, s.blobStorage, s.dataColumnStorage, s.peerDasStateReader, s.cfg.EnableBlocks,
+		s.cfg.BeaconConfig, s.ethClock, s.handshaker, s.forkChoiceReader, s.blobStorage, s.dataColumnStorage, s.peerDasStateReader, s.cfg.EnableBlocks, s.cfg.EnvelopeRebuilder,
 	).Start()
 
 	/*if err := s.connectToBootnodes(); err != nil {
@@ -189,6 +188,7 @@ func (s *Sentinel) Start() (*enode.LocalNode, error) {
 			log.Trace("[Sentinel] Peer disconnected", "peer", peerId, "direction", c.Stat().Direction, "addr", c.RemoteMultiaddr())
 		},
 	})
+	s.staticPeers = staticPeerIDs(s.cfg.NetworkConfig.StaticPeers)
 	go s.listenForPeers()
 	go s.proactiveSubnetPeerSearch() // Proactively search for peers when subnet coverage is low
 	_, connected, _ := s.GetPeersCount()
@@ -250,13 +250,22 @@ func peerIsInbound(conns []network.Conn) bool {
 	return len(conns) > 0 && conns[0].Stat().Direction != network.DirOutbound
 }
 
+// openConns leaves out connections that are closed but not yet removed from the network.
+func openConns(n network.Network, pid peer.ID) []network.Conn {
+	return slices.DeleteFunc(n.ConnsToPeer(pid), network.Conn.IsClosed)
+}
+
 func (s *Sentinel) peerCountsByDirection(exclude peer.ID) peerCounts {
 	var counts peerCounts
 	for _, pid := range s.p2p.Host().Network().Peers() {
 		if pid == exclude {
 			continue
 		}
-		if peerIsInbound(s.p2p.Host().Network().ConnsToPeer(pid)) {
+		conns := openConns(s.p2p.Host().Network(), pid)
+		if len(conns) == 0 {
+			continue
+		}
+		if peerIsInbound(conns) {
 			counts.inbound++
 		} else {
 			counts.outbound++
@@ -292,11 +301,16 @@ func (s *Sentinel) GetPeersInfos() *sentinelproto.PeersInfoResponse {
 			entry.Address = peerInfo.Addrs[0].String()
 		}
 		entry.Pid = peerInfo.ID.String()
-		entry.State = "connected"
-		if s.p2p.Host().Network().Connectedness(p) != network.Connected {
-			entry.State = "disconnected"
+		// One snapshot gives the state and the direction. Relay is disabled, so a peer is connected when it has
+		// an open connection. A closed connection stays listed until libp2p removes it, so the direction comes
+		// from the first open one, or from the listed ones when none is open.
+		conns := s.p2p.Host().Network().ConnsToPeer(p)
+		entry.State = "disconnected"
+		if i := slices.IndexFunc(conns, func(c network.Conn) bool { return !c.IsClosed() }); i >= 0 {
+			entry.State = "connected"
+			conns = conns[i:]
 		}
-		if peerIsInbound(s.p2p.Host().Network().ConnsToPeer(p)) {
+		if peerIsInbound(conns) {
 			entry.Direction = "inbound"
 		} else {
 			entry.Direction = "outbound"
@@ -359,7 +373,7 @@ func (s *Sentinel) Identity() (pid, enrStr string, p2pAddresses, discoveryAddres
 	if err := s.listener.LocalNode().Node().Load(syncNetEnr); err != nil {
 		s.logger.Debug("[IDENTITY] Could not load sync subnet", "err", err)
 	}
-	cgc := s.forkChoiceReader.GetPeerDas().StateReader().GetAdvertisedCgc()
+	cgc := s.peerDasStateReader.GetAdvertisedCgc()
 	metadata = &cltypes.Metadata{
 		SeqNumber:         s.listener.LocalNode().Seq(),
 		Attnets:           [8]byte(subnetField),

@@ -14,7 +14,7 @@ The TxPool namespace must be explicitly enabled using the `--http.api` flag when
 
 * Erigon's transaction pool is organized into three sub-pools: pending (executable), baseFee (insufficient base fee), and queued (nonce gaps)
 * The `txpool_content`, `txpool_contentFrom`, `txpool_inspect` and `txpool_status` methods expose only the `pending` and `queued` categories, as defined by the `ethereum/execution-apis` specification. Transactions in the internal baseFee sub-pool are nonce-ready and otherwise valid, but are not executable at the current base fee: they wait for the fee condition to change. They are reported as pending, matching Geth
-* Blob transactions (type 3) are not reported by `txpool_content`, `txpool_contentFrom` and `txpool_inspect`, matching Geth and Nethermind. They are still counted by `txpool_status`
+* Blob transactions (type 3) are reported by `txpool_content`, `txpool_contentFrom` and `txpool_inspect`, as the `ethereum/execution-apis` specification defines and as Reth does. Geth and Nethermind leave them out
 * The pool can run either integrated within the main Erigon process or as a separate service for scalability
 * Transaction pool methods communicate via gRPC with the TxPool service when running in external mode
 
@@ -51,7 +51,7 @@ The TxPool namespace must be explicitly enabled using the `--http.api` flag when
 
 ## **txpool\_content**
 
-Returns the content of the transaction pool, organized by sender address and categorized into pending and queued transactions. Blob transactions are not returned.
+Returns the content of the transaction pool, organized by sender address and categorized into pending and queued transactions.
 
 **Parameters**
 
@@ -103,7 +103,7 @@ curl -s --data '{"jsonrpc":"2.0","method":"txpool_contentFrom","params":["0xb60e
 
 ## **txpool\_inspect**
 
-Returns a text summary of every transaction in the pool, organized like `txpool_content` by sub-pool, sender address and nonce, for quick inspection without the full transaction objects. Blob transactions are not returned.
+Returns a text summary of every transaction in the pool, organized like `txpool_content` by sub-pool, sender address and nonce, for quick inspection without the full transaction objects.
 
 Each entry has the form `<to>: <value> wei + <gas limit> gas × <gas price> wei`, or `contract creation: ...` when the transaction has no recipient. For EIP-1559 and later transaction types the price shown is the fee cap (`maxFeePerGas`), as Geth reports it.
 

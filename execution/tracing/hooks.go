@@ -51,6 +51,7 @@ type IntraBlockState interface {
 	GetCodeHash(accounts.Address) (accounts.CodeHash, error)
 	GetState(addr accounts.Address, key accounts.StorageKey) (uint256.Int, error)
 	Exist(accounts.Address) (bool, error)
+	HasSelfdestructed(accounts.Address) (bool, error)
 	GetRefund() uint64
 }
 
@@ -171,6 +172,15 @@ type (
 		- State events -
 	*/
 
+	// AccountAccessHook reports an intended precompile account access before its
+	// gas charge, including attempts where that charge fails. Handlers must not
+	// read or warm the account in execution state.
+	AccountAccessHook = func(addr accounts.Address)
+
+	// AccountReadHook is called before a precompile reads an account, after the
+	// account access gas charge succeeds.
+	AccountReadHook = func(addr accounts.Address)
+
 	// BalanceChangeHook is called when the balance of an account changes.
 	BalanceChangeHook = func(addr accounts.Address, prev, new uint256.Int, reason BalanceChangeReason)
 
@@ -218,6 +228,8 @@ type Hooks struct {
 	OnSystemCallStartV2 OnSystemCallStartHookV2
 	OnSystemCallEnd     OnSystemCallEndHook
 	// State events
+	OnAccountAccess AccountAccessHook
+	OnAccountRead   AccountReadHook
 	OnBalanceChange BalanceChangeHook
 	OnNonceChange   NonceChangeHook
 	OnNonceChangeV2 NonceChangeHookV2
@@ -547,3 +559,16 @@ func (m *OpcodeMask) wants(op byte) bool {
 
 // WantsOpcode reports whether the hooks ask to see op.
 func (h *Hooks) WantsOpcode(op byte) bool { return h.OnOpcodeMask.wants(op) }
+
+// WantsAnyOpcode reports whether the hooks ask to see any op in m.
+func (h *Hooks) WantsAnyOpcode(m *OpcodeMask) bool {
+	if h.OnOpcodeMask == nil {
+		return true
+	}
+	for i, w := range h.OnOpcodeMask.words {
+		if w&m.words[i] != 0 {
+			return true
+		}
+	}
+	return false
+}

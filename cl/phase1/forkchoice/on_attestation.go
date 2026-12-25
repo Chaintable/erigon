@@ -39,16 +39,22 @@ func (f *ForkChoiceStore) OnAttestation(
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.onAttestationLocked(attestation, fromBlock, nil, common.Hash{})
+	return f.onAttestationLocked(attestation, fromBlock, nil)
 }
 
-// onAttestationLocked reads the committees from blockState, the post-state of the block at blockRoot, when it
-// has the target's shuffling.
+// blockAttestationSource supplies prepared indices from an importing block's post-state.
+type blockAttestationSource struct {
+	state            *state.CachingBeaconState
+	root             common.Hash
+	attestingIndices preparedAttestingIndices
+}
+
+// onAttestationLocked validates the attestation and updates latest messages. It takes indices from source when the
+// attestation is from the block and source's post-state has the target's shuffling.
 func (f *ForkChoiceStore) onAttestationLocked(
 	attestation *solid.Attestation,
 	fromBlock bool,
-	blockState *state.CachingBeaconState,
-	blockRoot common.Hash,
+	source *blockAttestationSource,
 ) error {
 	f.headHash = common.Hash{} // reset current head hash to force recomputation on next GetHead
 	f.headPayloadStatus = cltypes.PayloadStatusPending
@@ -72,9 +78,9 @@ func (f *ForkChoiceStore) onAttestationLocked(
 	target := data.Target
 
 	useCheckpointState := f.syncedDataManager.Syncing()
-	if blockState != nil && f.HeadStateHasTargetShuffling(blockState, blockRoot, target) {
+	if source != nil && fromBlock && f.HeadStateHasTargetShuffling(source.state, source.root, target) {
 		useCheckpointState = false
-		attestationIndicies, err = f.verifyAttestationWithState(blockState, attestation, fromBlock)
+		attestationIndicies, err = source.attestingIndices.indices, source.attestingIndices.err
 	} else if !useCheckpointState {
 		if err := f.syncedDataManager.ViewHeadStateWithIdentity(func(headState *state.CachingBeaconState, headRoot common.Hash, _ uint64) error {
 			if !f.HeadStateHasTargetShuffling(headState, headRoot, target) {
@@ -121,7 +127,7 @@ func (f *ForkChoiceStore) HeadStateHasTargetShuffling(headState *state.CachingBe
 
 // TargetBeaconCommittee returns a committee from the target checkpoint state.
 // claimBuild is called only by the caller that starts an uncached build, and a false result refuses the build.
-func (f *ForkChoiceStore) TargetBeaconCommittee(target solid.Checkpoint, slot, committeeIndex uint64, claimBuild func() bool) ([]uint64, uint64, error) {
+func (f *ForkChoiceStore) TargetBeaconCommittee(target solid.Checkpoint, slot, committeeIndex uint64, claimBuild func() bool) ([]uint32, uint64, error) {
 	targetState, err := f.targetCheckpointState(target, slot, claimBuild)
 	if err != nil {
 		return nil, 0, err

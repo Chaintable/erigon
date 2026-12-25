@@ -153,6 +153,9 @@ func countHuffmanArena(depths []uint64, bits int, depth, maxDepth uint64) (consu
 	if depth == depths[0] {
 		return 1, 0, 0
 	}
+	if depth > depths[0] {
+		return
+	}
 	if bits == 9 {
 		c, s, nt := countHuffmanArena(depths, 0, depth, maxDepth)
 		return c, s + (1 << min(int(maxDepth), 9)), nt + 1
@@ -224,13 +227,27 @@ func NewDecompressor(compressedFilePath string) (*Decompressor, error) {
 	return NewDecompressorWithMetadata(compressedFilePath, false)
 }
 
-func NewDecompressorWithMetadata(compressedFilePath string, hasMetadata bool) (_ *Decompressor, err error) {
+func NewDecompressorWithMetadata(compressedFilePath string, hasMetadata bool) (*Decompressor, error) {
+	f, err := os.Open(compressedFilePath)
+	if err != nil {
+		return nil, err
+	}
+	return newDecompressor(f, hasMetadata)
+}
+
+func NewDecompressorFromFile(f *os.File) (*Decompressor, error) {
+	return newDecompressor(f, false)
+}
+
+func newDecompressor(f *os.File, hasMetadata bool) (_ *Decompressor, err error) {
+	compressedFilePath := f.Name()
 	_, fName := filepath.Split(compressedFilePath)
 	validationPassed := false
 	d := &Decompressor{
 		filePath:    compressedFilePath,
 		fileName:    fName,
 		hasMetadata: hasMetadata,
+		f:           f,
 	}
 
 	defer func() {
@@ -241,11 +258,6 @@ func NewDecompressorWithMetadata(compressedFilePath string, hasMetadata bool) (_
 			d.Close()
 		}
 	}()
-
-	d.f, err = os.Open(compressedFilePath)
-	if err != nil {
-		return nil, err
-	}
 
 	var stat os.FileInfo
 	if stat, err = d.f.Stat(); err != nil {
@@ -460,6 +472,9 @@ func buildCondensedPatternTable(table *patternTable, depths []uint64, patterns [
 	if len(depths) == 0 {
 		return 0, nil
 	}
+	if depth > depths[0] {
+		return 0, fmt.Errorf("buildCondensedPatternTable: leaf depth=%d is shallower than node depth=%d", depths[0], depth)
+	}
 	if depth == depths[0] {
 		//fmt.Printf("depth=%d, maxDepth=%d, code=[%b], codeLen=%d, pattern=[%x]\n", depth, maxDepth, code, bits, pattern)
 		idx, cw := arena.allocCW(code, word(patterns[0]), byte(bits), nil)
@@ -495,6 +510,9 @@ func buildPosTable(depths []uint64, poss []uint64, table *posTable, code uint16,
 	}
 	if len(depths) == 0 {
 		return 0, nil
+	}
+	if depth > depths[0] {
+		return 0, fmt.Errorf("buildPosTable: leaf depth=%d is shallower than node depth=%d", depths[0], depth)
 	}
 	if depth == depths[0] {
 		p := poss[0]
@@ -798,6 +816,8 @@ type Getter struct {
 	multiPageReadThreshold     uint64
 	trace                      bool
 	residencyGate              bool
+	slowReset                  bool // residencyGate or a probe set
+	probe                      *mmap.Probe
 }
 
 func (g *Getter) MadvNormal() MadvDisabler {
@@ -961,9 +981,27 @@ func (g *Getter) DataLen() int {
 	return len(g.data)
 }
 
+// SetProbe makes the next reads touch their pages through pr; nil turns probing off.
+func (g *Getter) SetProbe(pr *mmap.Probe) {
+	g.probe = pr
+	g.slowReset = g.residencyGate || pr != nil
+}
+
+func (g *Getter) Probe() *mmap.Probe { return g.probe }
+
 func (g *Getter) Reset(offset uint64) {
 	g.dataP = offset
 	g.dataBit = 0
+	if g.slowReset {
+		g.resetSlow(offset)
+	}
+}
+
+// resetSlow keeps the probe and the residency gate out of Reset, so Reset still inlines.
+func (g *Getter) resetSlow(offset uint64) {
+	if g.probe != nil && offset < uint64(len(g.data)) {
+		g.probe.Touch(unsafe.Pointer(&g.data[offset]))
+	}
 	if g.residencyGate {
 		g.ensureResident(offset)
 	}

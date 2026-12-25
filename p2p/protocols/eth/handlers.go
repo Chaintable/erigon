@@ -52,7 +52,7 @@ func AnswerGetBlockHeadersQuery(db kv.Tx, query *GetBlockHeadersPacket, blockRea
 		lookups int
 	)
 
-	for !unknown && len(headers) < int(query.Amount) && bytes < softResponseLimit &&
+	for !unknown && uint64(len(headers)) < query.Amount && bytes < softResponseLimit &&
 		len(headers) < MaxHeadersServe && lookups < 2*MaxHeadersServe {
 		lookups++
 		// Retrieve the next header satisfying the query
@@ -157,9 +157,10 @@ func AnswerGetBlockBodiesQuery(db kv.Tx, query GetBlockBodiesPacket, blockReader
 			lookups >= 2*MaxBodiesServe {
 			break
 		}
+		// Stop at the first unknown hash: each one may scan all header snapshots.
 		number, _ := blockReader.HeaderNumber(context.Background(), db, hash)
 		if number == nil {
-			continue
+			break
 		}
 		bodyRLP, _ := blockReader.BodyRlp(context.Background(), db, hash, *number)
 		if len(bodyRLP) == 0 {

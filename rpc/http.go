@@ -34,6 +34,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/golang-jwt/jwt/v4"
@@ -45,7 +46,7 @@ import (
 )
 
 const (
-	maxRequestContentLength = 1024 * 1024 * 32 // 32MB
+	MaxRequestContentLength = 1024 * 1024 * 32 // 32MB
 	contentType             = "application/json"
 	jwtTokenExpiry          = 60 * time.Second
 )
@@ -104,7 +105,7 @@ func DialHTTPWithClient(endpoint string, client *http.Client, logger log.Logger)
 	}
 
 	cfg := &clientConfig{httpClient: client}
-	return newClient(context.Background(), cfg, newClientTransportHTTP(endpoint, cfg), logger)
+	return newClient(context.Background(), newClientTransportHTTP(endpoint, cfg), logger)
 }
 
 // DialHTTP creates a new RPC client that connects to an RPC server over HTTP.
@@ -243,11 +244,12 @@ type httpServerConn struct {
 	r *http.Request
 }
 
-func newHTTPServerConn(r *http.Request, w http.ResponseWriter, body io.Reader) ServerCodec {
+func newHTTPServerConn(r *http.Request, w io.Writer, body io.Reader) ServerCodec {
 	conn := &httpServerConn{Writer: w, r: r}
 	// if the request is a GET request, and the body is empty, we turn the request into fake json rpc request, see below
 	// https://www.jsonrpc.org/historical/json-rpc-over-http.html#encoded-parameters
 	// we however allow for non base64 encoded parameters to be passed
+	var encodeErr error
 	if r.Method == http.MethodGet && r.ContentLength == 0 {
 		// default id 1
 		id := `1`
@@ -262,7 +264,7 @@ func newHTTPServerConn(r *http.Request, w http.ResponseWriter, body io.Reader) S
 			param = pb
 		}
 		buf := new(bytes.Buffer)
-		_ = json.NewEncoder(buf).Encode(jsonrpcMessage{ //nolint:errchkjson
+		encodeErr = json.NewEncoder(buf).Encode(jsonrpcMessage{
 			ID:     json.RawMessage(id),
 			Method: method_up,
 			Params: param,
@@ -270,11 +272,14 @@ func newHTTPServerConn(r *http.Request, w http.ResponseWriter, body io.Reader) S
 		conn.Reader = buf
 	} else {
 		// it's a post request or whatever, so just process it like normal
-		conn.Reader = io.LimitReader(body, maxRequestContentLength)
+		conn.Reader = io.LimitReader(body, MaxRequestContentLength)
 	}
 	// The body holds one message, so it can be read in one go and checked once.
 	// ServeHTTP holds the body's budget charge for the whole request.
 	readFrame := func() ([]byte, func(), error) {
+		if encodeErr != nil {
+			return nil, nil, encodeErr
+		}
 		// The hint stops at the uncharged size: a declared size costs the peer nothing
 		// until the bytes arrive, so it must not drive an allocation.
 		hint := 0
@@ -327,19 +332,19 @@ func (t *httpServerConn) RemoteAddr() string {
 // SetWriteDeadline does nothing and always returns nil.
 func (t *httpServerConn) SetWriteDeadline(time.Time) error { return nil }
 
-// httpOverloadedKey signals that the inner DB gate (kv.ErrReadTxLimitExceeded) rejected this request.
-// ServeHTTP injects the *bool; runMethod sets it so the correct HTTP 503 status is written before flush.
+// httpOverloadedKey signals that the server rejected this request as overloaded: the inner DB
+// gate (kv.ErrReadTxLimitExceeded) or the ingress byte budget.
 type httpOverloadedKey struct{}
 
-func withOverloadedFlag(ctx context.Context) (context.Context, *bool) {
-	flag := new(bool)
+func withOverloadedFlag(ctx context.Context) (context.Context, *atomic.Bool) {
+	flag := new(atomic.Bool)
 	return context.WithValue(ctx, httpOverloadedKey{}, flag), flag
 }
 
-// SetOverloadedFlag marks the current HTTP request as DB-overloaded.
+// SetOverloadedFlag marks the current HTTP request as overloaded.
 func SetOverloadedFlag(ctx context.Context) {
-	if flag, _ := ctx.Value(httpOverloadedKey{}).(*bool); flag != nil {
-		*flag = true
+	if flag, _ := ctx.Value(httpOverloadedKey{}).(*atomic.Bool); flag != nil {
+		flag.Store(true)
 	}
 }
 
@@ -403,20 +408,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	w.Header().Set("content-type", contentType)
-	codec := newHTTPServerConn(r, w, body)
+	w.Header().Set("Content-Type", contentType)
+	sent := &sentWriter{w: w}
+	codec := newHTTPServerConn(r, sent, body)
 	defer codec.Close()
 	var stream *jsonstream.Stream
-	var sent *sentWriter
 	if !s.disableStreaming {
-		sent = &sentWriter{w: w}
 		stream = jsonstream.Get(sent)
 		defer jsonstream.Put(stream)
 	}
 
 	errorMsg := s.serveSingleRequest(ctx, codec, stream)
 	if errorMsg != nil {
-		if *overloaded {
+		if overloaded.Load() {
 			w.Header().Set("Retry-After", "1")
 			w.WriteHeader(http.StatusServiceUnavailable)
 		} else {
@@ -435,7 +439,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		// If the inner DB gate rejected the request, the JSON-RPC error body is already
 		// buffered in the stream. Set 503 before flushing so the status is correct.
-		if *overloaded {
+		if overloaded.Load() && !sent.sent {
 			w.Header().Set("Retry-After", "1")
 			w.WriteHeader(http.StatusServiceUnavailable)
 		}
@@ -458,16 +462,21 @@ func validateRequest(r *http.Request) (int, error) {
 	if r.Method == http.MethodPut || r.Method == http.MethodDelete {
 		return http.StatusMethodNotAllowed, errors.New("method not allowed")
 	}
-	if r.ContentLength > maxRequestContentLength {
-		err := fmt.Errorf("content length too large (%d>%d)", r.ContentLength, maxRequestContentLength)
+	if r.ContentLength > MaxRequestContentLength {
+		err := fmt.Errorf("content length too large (%d>%d)", r.ContentLength, MaxRequestContentLength)
 		return http.StatusRequestEntityTooLarge, err
 	}
-	// Allow OPTIONS and GET (regardless of content-type)
-	if r.Method == http.MethodOptions || r.Method == http.MethodGet {
+	if r.Method == http.MethodOptions {
 		return 0, nil
 	}
+	// GET calls need the content type too: a cross-site page can send a GET without a CORS
+	// preflight, but not one carrying this header.
 	// Check content-type
-	if mt, _, err := mime.ParseMediaType(r.Header.Get("content-type")); err == nil {
+	ct := r.Header.Get("Content-Type")
+	if ct == contentType {
+		return 0, nil
+	}
+	if mt, _, err := mime.ParseMediaType(ct); err == nil {
 		if slices.Contains(acceptedContentTypes, mt) {
 			return 0, nil
 		}
@@ -478,6 +487,14 @@ func validateRequest(r *http.Request) (int, error) {
 }
 
 func CheckJwtSecret(w http.ResponseWriter, r *http.Request, jwtSecret []byte) bool {
+	if err := ValidateJWT(r, jwtSecret); err != nil {
+		http.Error(w, err.Error(), http.StatusForbidden)
+		return false
+	}
+	return true
+}
+
+func ValidateJWT(r *http.Request, jwtSecret []byte) error {
 	var tokenStr string
 	// Check if JWT signature is correct
 	if auth := r.Header.Get("Authorization"); len(auth) >= 7 && strings.EqualFold(auth[:7], "bearer ") {
@@ -485,8 +502,7 @@ func CheckJwtSecret(w http.ResponseWriter, r *http.Request, jwtSecret []byte) bo
 	}
 
 	if len(tokenStr) == 0 {
-		http.Error(w, "missing token", http.StatusForbidden)
-		return false
+		return errors.New("missing token")
 	}
 
 	keyFunc := func(token *jwt.Token) (any, error) {
@@ -502,22 +518,20 @@ func CheckJwtSecret(w http.ResponseWriter, r *http.Request, jwtSecret []byte) bo
 
 	switch {
 	case err != nil:
-		http.Error(w, err.Error(), http.StatusForbidden)
+		return err
 	case !token.Valid:
-		http.Error(w, "invalid token", http.StatusForbidden)
+		return errors.New("invalid token")
 	case !claims.VerifyExpiresAt(time.Now(), false): // optional
-		http.Error(w, "token is expired", http.StatusForbidden)
+		return errors.New("token is expired")
 	case claims.IssuedAt == nil:
-		http.Error(w, "missing issued-at", http.StatusForbidden)
+		return errors.New("missing issued-at")
 	case time.Since(claims.IssuedAt.Time) > jwtTokenExpiry:
-		http.Error(w, "stale token", http.StatusForbidden)
+		return errors.New("stale token")
 	case time.Until(claims.IssuedAt.Time) > jwtTokenExpiry:
-		http.Error(w, "future token", http.StatusForbidden)
+		return errors.New("future token")
 	default:
-		return true
+		return nil
 	}
-
-	return false
 }
 
 type sentWriter struct {

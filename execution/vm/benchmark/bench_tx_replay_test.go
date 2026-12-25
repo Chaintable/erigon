@@ -113,7 +113,6 @@ func (r *txReplay) run(tb testing.TB) *evmtypes.ExecutionResult {
 	ibs := state.NewPooled(r.reader)
 	defer state.ReleasePooled(ibs)
 	ibs.SetVersionMap(state.NewVersionMap(nil))
-	ibs.SetNoMaterialize(true)
 	ibs.SetTxContext(0, 0)
 	ibs.SetNoConflictDetection()
 	msg, err := r.txn.AsMessage(r.signer, &r.blockCtx.BaseFee, r.rules)
@@ -162,7 +161,7 @@ func testReplayUsesThePrestate(t *testing.T, txFields string, gasUsed uint64) {
 			"receiptsRoot": "0x0000000000000000000000000000000000000000000000000000000000000000",
 			"logsBloom": "0x`+strings.Repeat("00", 256)+`",
 			"difficulty": "0x0", "number": "0x1000000", "gasLimit": "0x2000000", "gasUsed": "0x0",
-			"timestamp": "0x6800000000", "extraData": "0x", "baseFeePerGas": "0x1",
+			"timestamp": "0x6b000000", "extraData": "0x", "baseFeePerGas": "0x1",
 			"mixHash": "0x0000000000000000000000000000000000000000000000000000000000000000",
 			"nonce": "0x0000000000000000"},
 		"prestate": {
