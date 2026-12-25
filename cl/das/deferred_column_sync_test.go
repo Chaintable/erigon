@@ -22,6 +22,7 @@ import (
 	"slices"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -188,8 +189,8 @@ func TestDeferredColumnSyncQueueFailedAfterForgetLeavesNoEntry(t *testing.T) {
 	require.Empty(t, queue.entries)
 }
 
-// preGloasCustodyGrace is half the time to the attestation deadline: 1999.5 ms on 12 s slots,
-// where ATTESTATION_DUE_BPS puts the deadline at 3999 ms.
+// preGloasCustodyGrace is half the time to the attestation deadline: 2 seconds on 12 s slots,
+// where ATTESTATION_DUE_BPS puts the deadline at 4 seconds.
 func preGloasCustodyGrace(cfg *clparams.BeaconChainConfig) time.Duration {
 	return time.Duration(cfg.AttestationDueMs(false)) * time.Millisecond / 2
 }
@@ -217,7 +218,7 @@ func TestDeferredColumnSyncTick(t *testing.T) {
 	fiveSecondSlots := clparams.MainnetBeaconConfig
 	fiveSecondSlots.SecondsPerSlot = 5
 	d := &peerdas{beaconConfig: &fiveSecondSlots}
-	require.Equal(t, 833*time.Millisecond, d.custodyGrace(false))
+	require.Equal(t, 833500*time.Microsecond, d.custodyGrace(false))
 	require.Equal(t, 625*time.Millisecond, d.custodyGrace(true))
 	require.Equal(t, 156250*time.Microsecond, d.deferredColumnSyncTick())
 }
@@ -260,51 +261,55 @@ func TestSyncColumnDataLaterSchedulesTheFirstAttempt(t *testing.T) {
 }
 
 func TestSyncColumnDataWorkerDropsRootsThatLeftTheServeRange(t *testing.T) {
-	cfg := clparams.MainnetBeaconConfig
-	cfg.FuluForkEpoch = 0
-	cfg.InitializeForkSchedule()
-	block, root := fuluColumnBlock(t, &cfg, 1)
-	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
-	currentSlot := (cfg.MinEpochsForDataColumnSidecarsRequests + 1) * cfg.SlotsPerEpoch
-	clock.EXPECT().GetCurrentSlot().Return(currentSlot).AnyTimes()
-	// A root still in range would wait for its grace and stay queued.
-	clock.EXPECT().GetSlotTime(gomock.Any()).Return(time.Now().Add(time.Hour)).AnyTimes()
-	d := &peerdas{beaconConfig: &cfg, ethClock: clock, caplinConfig: &clparams.CaplinConfig{}}
-	require.NoError(t, d.SyncColumnDataLater(block))
+	synctest.Test(t, func(t *testing.T) {
+		cfg := clparams.MainnetBeaconConfig
+		cfg.FuluForkEpoch = 0
+		cfg.InitializeForkSchedule()
+		block, root := fuluColumnBlock(t, &cfg, 1)
+		clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+		currentSlot := (cfg.MinEpochsForDataColumnSidecarsRequests + 1) * cfg.SlotsPerEpoch
+		clock.EXPECT().GetCurrentSlot().Return(currentSlot).AnyTimes()
+		// A root still in range would wait for its grace and stay queued.
+		clock.EXPECT().GetSlotTime(gomock.Any()).Return(time.Now().Add(time.Hour)).AnyTimes()
+		d := &peerdas{beaconConfig: &cfg, ethClock: clock, caplinConfig: &clparams.CaplinConfig{}}
+		require.NoError(t, d.SyncColumnDataLater(block))
 
-	go d.syncColumnDataWorker(t.Context())
-	require.Eventually(t, func() bool {
-		return !queued(&d.blocksToCheckSync, root)
-	}, 5*time.Second, 10*time.Millisecond)
+		go d.syncColumnDataWorker(t.Context())
+		require.Eventually(t, func() bool {
+			return !queued(&d.blocksToCheckSync, root)
+		}, 5*time.Second, 10*time.Millisecond)
+	})
 }
 
 func TestSyncColumnDataWorkerForgetsAnAvailableRoot(t *testing.T) {
-	cfg := clparams.MainnetBeaconConfig
-	cfg.FuluForkEpoch = 0
-	cfg.SecondsPerSlot = 1 // an archive node gives gossip one slot from enqueue
-	cfg.InitializeForkSchedule()
-	block, root := fuluColumnBlock(t, &cfg, 1)
-	ctrl := gomock.NewController(t)
-	clock := eth_clock.NewMockEthereumClock(ctrl)
-	clock.EXPECT().GetCurrentSlot().Return(uint64(2)).AnyTimes()
-	clock.EXPECT().GetSlotTime(gomock.Any()).Return(time.Now().Add(-time.Hour)).AnyTimes()
-	columnStorage := blob_storage_mock_services.NewMockDataColumnStorage(ctrl)
-	columnStorage.EXPECT().GetSavedColumnIndex(gomock.Any(), uint64(1), root).Return(nil, nil).AnyTimes()
-	blobStorage := blob_storage_mock_services.NewMockBlobStorage(ctrl)
-	blobStorage.EXPECT().KzgCommitmentsCount(gomock.Any(), root).Return(uint32(1), nil).AnyTimes()
-	d := &peerdas{
-		beaconConfig:  &cfg,
-		ethClock:      clock,
-		caplinConfig:  &clparams.CaplinConfig{ArchiveBlobs: true},
-		columnStorage: columnStorage,
-		blobStorage:   blobStorage,
-	}
-	require.NoError(t, d.SyncColumnDataLater(block))
+	synctest.Test(t, func(t *testing.T) {
+		cfg := clparams.MainnetBeaconConfig
+		cfg.FuluForkEpoch = 0
+		cfg.SecondsPerSlot = 1 // an archive node gives gossip one slot from enqueue
+		cfg.InitializeForkSchedule()
+		block, root := fuluColumnBlock(t, &cfg, 1)
+		ctrl := gomock.NewController(t)
+		clock := eth_clock.NewMockEthereumClock(ctrl)
+		clock.EXPECT().GetCurrentSlot().Return(uint64(2)).AnyTimes()
+		clock.EXPECT().GetSlotTime(gomock.Any()).Return(time.Now().Add(-time.Hour)).AnyTimes()
+		columnStorage := blob_storage_mock_services.NewMockDataColumnStorage(ctrl)
+		columnStorage.EXPECT().GetSavedColumnIndex(gomock.Any(), uint64(1), root).Return(nil, nil).AnyTimes()
+		blobStorage := blob_storage_mock_services.NewMockBlobStorage(ctrl)
+		blobStorage.EXPECT().KzgCommitmentsCount(gomock.Any(), root).Return(uint32(1), nil).AnyTimes()
+		d := &peerdas{
+			beaconConfig:  &cfg,
+			ethClock:      clock,
+			caplinConfig:  &clparams.CaplinConfig{ArchiveBlobs: true},
+			columnStorage: columnStorage,
+			blobStorage:   blobStorage,
+		}
+		require.NoError(t, d.SyncColumnDataLater(block))
 
-	go d.syncColumnDataWorker(t.Context())
-	require.Eventually(t, func() bool {
-		return !queued(&d.blocksToCheckSync, root)
-	}, 5*time.Second, 10*time.Millisecond)
+		go d.syncColumnDataWorker(t.Context())
+		require.Eventually(t, func() bool {
+			return !queued(&d.blocksToCheckSync, root)
+		}, 5*time.Second, 10*time.Millisecond)
+	})
 }
 
 // peerCountSentinel reports active peers that serve no columns: before Fulu the RPC's column-peer
@@ -322,44 +327,46 @@ func (s *peerCountSentinel) GetPeers(context.Context, *sentinelproto.EmptyMessag
 
 // Without peers no download can run, so the worker does not scan the stored columns either.
 func TestSyncColumnDataWorkerSkipsTheAvailabilityScanWithoutPeers(t *testing.T) {
-	cfg := clparams.MainnetBeaconConfig
-	cfg.FuluForkEpoch = 0
-	cfg.SecondsPerSlot = 1
-	cfg.InitializeForkSchedule()
-	block, _ := fuluColumnBlock(t, &cfg, 1)
-	ctrl := gomock.NewController(t)
-	clock := eth_clock.NewMockEthereumClock(ctrl)
-	clock.EXPECT().GetCurrentSlot().Return(uint64(2)).AnyTimes()
-	// The RPC's column-peer refresher stays idle before Fulu.
-	clock.EXPECT().GetCurrentEpoch().Return(uint64(0)).AnyTimes()
-	clock.EXPECT().StateVersionByEpoch(gomock.Any()).Return(clparams.DenebVersion).AnyTimes()
-	clock.EXPECT().GetSlotTime(gomock.Any()).Return(time.Now().Add(-time.Hour)).AnyTimes()
-	var scans atomic.Int32
-	sentinel := &peerCountSentinel{}
-	columnStorage := blob_storage_mock_services.NewMockDataColumnStorage(ctrl)
-	columnStorage.EXPECT().GetSavedColumnIndex(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-		func(context.Context, uint64, common.Hash) ([]uint64, error) {
-			scans.Add(1)
-			return nil, nil
-		}).AnyTimes()
-	blobStorage := blob_storage_mock_services.NewMockBlobStorage(ctrl)
-	blobStorage.EXPECT().KzgCommitmentsCount(gomock.Any(), gomock.Any()).Return(uint32(0), nil).AnyTimes()
-	d := &peerdas{
-		beaconConfig:  &cfg,
-		ethClock:      clock,
-		caplinConfig:  &clparams.CaplinConfig{ArchiveBlobs: true},
-		columnStorage: columnStorage,
-		blobStorage:   blobStorage,
-		rpc:           rpc.NewBeaconRpcP2P(t.Context(), sentinel, &cfg, clock),
-	}
-	require.NoError(t, d.SyncColumnDataLater(block))
+	synctest.Test(t, func(t *testing.T) {
+		cfg := clparams.MainnetBeaconConfig
+		cfg.FuluForkEpoch = 0
+		cfg.SecondsPerSlot = 1
+		cfg.InitializeForkSchedule()
+		block, _ := fuluColumnBlock(t, &cfg, 1)
+		ctrl := gomock.NewController(t)
+		clock := eth_clock.NewMockEthereumClock(ctrl)
+		clock.EXPECT().GetCurrentSlot().Return(uint64(2)).AnyTimes()
+		// The RPC's column-peer refresher stays idle before Fulu.
+		clock.EXPECT().GetCurrentEpoch().Return(uint64(0)).AnyTimes()
+		clock.EXPECT().StateVersionByEpoch(gomock.Any()).Return(clparams.DenebVersion).AnyTimes()
+		clock.EXPECT().GetSlotTime(gomock.Any()).Return(time.Now().Add(-time.Hour)).AnyTimes()
+		var scans atomic.Int32
+		sentinel := &peerCountSentinel{}
+		columnStorage := blob_storage_mock_services.NewMockDataColumnStorage(ctrl)
+		columnStorage.EXPECT().GetSavedColumnIndex(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+			func(context.Context, uint64, common.Hash) ([]uint64, error) {
+				scans.Add(1)
+				return nil, nil
+			}).AnyTimes()
+		blobStorage := blob_storage_mock_services.NewMockBlobStorage(ctrl)
+		blobStorage.EXPECT().KzgCommitmentsCount(gomock.Any(), gomock.Any()).Return(uint32(0), nil).AnyTimes()
+		d := &peerdas{
+			beaconConfig:  &cfg,
+			ethClock:      clock,
+			caplinConfig:  &clparams.CaplinConfig{ArchiveBlobs: true},
+			columnStorage: columnStorage,
+			blobStorage:   blobStorage,
+			rpc:           rpc.NewBeaconRpcP2P(t.Context(), sentinel, &cfg, clock),
+		}
+		require.NoError(t, d.SyncColumnDataLater(block))
 
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	go d.syncColumnDataWorker(ctx)
-	// The worker asks for peers only once the root is due; let it find none a few times.
-	require.Eventually(t, func() bool { return sentinel.calls.Load() >= 3 }, 10*time.Second, 10*time.Millisecond)
-	require.Zero(t, scans.Load())
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go d.syncColumnDataWorker(ctx)
+		// The worker asks for peers only once the root is due; let it find none a few times.
+		require.Eventually(t, func() bool { return sentinel.calls.Load() >= 3 }, 10*time.Second, 10*time.Millisecond)
+		require.Zero(t, scans.Load())
+	})
 }
 
 // unservedRootWorker queues a Fulu root at slot 1 that no peer serves, on an archive node whose
@@ -402,70 +409,76 @@ func unservedRootWorker(t *testing.T, canonicalAtSlot func(root common.Hash) com
 // A round that leaves columns missing ends at its deadline. Once the backoff reaches its cap, the
 // canonical check must still read the indices, so an orphaned root nobody serves is given up.
 func TestSyncColumnDataWorkerGivesUpAnOrphanAfterATimedOutRound(t *testing.T) {
-	d, root := unservedRootWorker(t, func(common.Hash) common.Hash { return common.Hash{0xaa} })
+	synctest.Test(t, func(t *testing.T) {
+		d, root := unservedRootWorker(t, func(common.Hash) common.Hash { return common.Hash{0xaa} })
 
-	go d.syncColumnDataWorker(t.Context())
-	require.Eventually(t, func() bool {
-		return !queued(&d.blocksToCheckSync, root)
-	}, 8*time.Second, 50*time.Millisecond)
+		go d.syncColumnDataWorker(t.Context())
+		require.Eventually(t, func() bool {
+			return !queued(&d.blocksToCheckSync, root)
+		}, 8*time.Second, 50*time.Millisecond)
+	})
 }
 
 // A canonical root at the backoff cap is kept and tried again. failed counts an attempt before the
 // canonical check, so only a second attempt shows that the root was kept.
 func TestSyncColumnDataWorkerKeepsACanonicalRootAtTheBackoffCap(t *testing.T) {
-	d, root := unservedRootWorker(t, func(root common.Hash) common.Hash { return root })
+	synctest.Test(t, func(t *testing.T) {
+		d, root := unservedRootWorker(t, func(root common.Hash) common.Hash { return root })
 
-	go d.syncColumnDataWorker(t.Context())
-	require.Eventually(t, func() bool {
-		return attempts(&d.blocksToCheckSync, root) >= 2
-	}, 10*time.Second, 50*time.Millisecond)
+		go d.syncColumnDataWorker(t.Context())
+		require.Eventually(t, func() bool {
+			return attempts(&d.blocksToCheckSync, root) >= 2
+		}, 10*time.Second, 50*time.Millisecond)
+	})
 }
 
 // With five-second slots the worker picks a due root up within its tick, well before a one-second
 // tick would.
 func TestSyncColumnDataWorkerPicksADueRootUpWithinTheTick(t *testing.T) {
-	cfg := clparams.MainnetBeaconConfig
-	cfg.FuluForkEpoch = 0
-	cfg.SecondsPerSlot = 5
-	cfg.InitializeForkSchedule()
-	block, root := fuluColumnBlock(t, &cfg, 1)
-	ctrl := gomock.NewController(t)
-	clock := eth_clock.NewMockEthereumClock(ctrl)
-	clock.EXPECT().GetCurrentSlot().Return(uint64(2)).AnyTimes()
-	scanned := make(chan struct{}, 1)
-	columnStorage := blob_storage_mock_services.NewMockDataColumnStorage(ctrl)
-	columnStorage.EXPECT().GetSavedColumnIndex(gomock.Any(), uint64(1), root).DoAndReturn(
-		func(context.Context, uint64, common.Hash) ([]uint64, error) {
-			select {
-			case scanned <- struct{}{}:
-			default:
-			}
-			// Every column is stored, so no download round starts.
-			columns := make([]uint64, cfg.NumberOfColumns)
-			for i := range columns {
-				columns[i] = uint64(i)
-			}
-			return columns, nil
-		}).AnyTimes()
-	blobStorage := blob_storage_mock_services.NewMockBlobStorage(ctrl)
-	blobStorage.EXPECT().KzgCommitmentsCount(gomock.Any(), root).Return(uint32(1), nil).AnyTimes()
-	d := &peerdas{
-		beaconConfig:  &cfg,
-		ethClock:      clock,
-		caplinConfig:  &clparams.CaplinConfig{ArchiveBlobs: true},
-		columnStorage: columnStorage,
-		blobStorage:   blobStorage,
-	}
-	d.blocksToCheckSync.add(root, block, time.Now())
+	synctest.Test(t, func(t *testing.T) {
+		cfg := clparams.MainnetBeaconConfig
+		cfg.FuluForkEpoch = 0
+		cfg.SecondsPerSlot = 5
+		cfg.InitializeForkSchedule()
+		block, root := fuluColumnBlock(t, &cfg, 1)
+		ctrl := gomock.NewController(t)
+		clock := eth_clock.NewMockEthereumClock(ctrl)
+		clock.EXPECT().GetCurrentSlot().Return(uint64(2)).AnyTimes()
+		scanned := make(chan struct{}, 1)
+		columnStorage := blob_storage_mock_services.NewMockDataColumnStorage(ctrl)
+		columnStorage.EXPECT().GetSavedColumnIndex(gomock.Any(), uint64(1), root).DoAndReturn(
+			func(context.Context, uint64, common.Hash) ([]uint64, error) {
+				select {
+				case scanned <- struct{}{}:
+				default:
+				}
+				// Every column is stored, so no download round starts.
+				columns := make([]uint64, cfg.NumberOfColumns)
+				for i := range columns {
+					columns[i] = uint64(i)
+				}
+				return columns, nil
+			}).AnyTimes()
+		blobStorage := blob_storage_mock_services.NewMockBlobStorage(ctrl)
+		blobStorage.EXPECT().KzgCommitmentsCount(gomock.Any(), root).Return(uint32(1), nil).AnyTimes()
+		d := &peerdas{
+			beaconConfig:  &cfg,
+			ethClock:      clock,
+			caplinConfig:  &clparams.CaplinConfig{ArchiveBlobs: true},
+			columnStorage: columnStorage,
+			blobStorage:   blobStorage,
+		}
+		d.blocksToCheckSync.add(root, block, time.Now())
 
-	start := time.Now()
-	go d.syncColumnDataWorker(t.Context())
-	select {
-	case <-scanned:
-		require.Less(t, time.Since(start), 600*time.Millisecond)
-	case <-time.After(5 * time.Second):
-		t.Fatal("the due root was not picked up")
-	}
+		start := time.Now()
+		go d.syncColumnDataWorker(t.Context())
+		select {
+		case <-scanned:
+			require.Less(t, time.Since(start), 600*time.Millisecond)
+		case <-time.After(5 * time.Second):
+			t.Fatal("the due root was not picked up")
+		}
+	})
 }
 
 // A recovery holds for a queued root only when FK20 would be slower than a by-root round, which it is from nine blobs.
@@ -611,6 +624,61 @@ func TestDeferredColumnSyncPrioritiseFirstAttemptHoldsOncePerQueuedRoot(t *testi
 	queue.add(root, block, now.Add(time.Hour))
 	hold, _, _ = queue.prioritiseFirstAttempt(root, now)
 	require.True(t, hold, "a root queued anew")
+}
+
+// holdable tells what prioritiseFirstAttempt would tell for a queued root, and changes nothing.
+func TestDeferredColumnSyncHoldableMatchesPrioritiseFirstAttemptAndChangesNothing(t *testing.T) {
+	now := time.Unix(1000, 0)
+	slot := 12 * time.Second
+	for _, tc := range []struct {
+		name    string
+		blobs   int
+		prepare func(queue *deferredColumnSyncs, root common.Hash)
+		hold    bool
+	}{
+		{"8 blobs", 8, nil, false},
+		{"9 blobs", 9, nil, true},
+		{"10 blobs", 10, nil, true},
+		{"attempt in flight", 9, func(queue *deferredColumnSyncs, root common.Hash) { queue.start([]common.Hash{root}) }, true},
+		{"already prioritised", 9, func(queue *deferredColumnSyncs, root common.Hash) { queue.prioritiseFirstAttempt(root, now) }, false},
+		{"storage error", 9, func(queue *deferredColumnSyncs, root common.Hash) { queue.retryLater(root, now, slot) }, false},
+		{"failed attempt", 9, func(queue *deferredColumnSyncs, root common.Hash) {
+			queue.start([]common.Hash{root})
+			queue.failed(root, now, slot, 32)
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			queue, root := pristineRoot(t, tc.blobs)
+			if tc.prepare != nil {
+				tc.prepare(queue, root)
+			}
+			for len(queue.wake) > 0 {
+				<-queue.wake
+			}
+			entry := *queue.entries[root]
+
+			require.Equal(t, tc.hold, queue.holdable(root))
+
+			require.Equal(t, entry, *queue.entries[root], "holdable changed the entry")
+			require.Empty(t, queue.wake)
+			hold, _, _ := queue.prioritiseFirstAttempt(root, now)
+			require.Equal(t, tc.hold, hold, "prioritiseFirstAttempt")
+		})
+	}
+
+	t.Run("absent root", func(t *testing.T) {
+		queue, _ := pristineRoot(t, 9)
+
+		require.False(t, queue.holdable(common.Hash{0xff}))
+	})
+	t.Run("backfilled root", func(t *testing.T) {
+		cfg := clparams.MainnetBeaconConfig
+		block, root := fuluColumnBlockWithBlobs(t, &cfg, 1, 9)
+		queue := &deferredColumnSyncs{wake: make(chan struct{}, 1)}
+		queue.add(root, &backfillColumnBlock{version: clparams.FuluVersion, slot: 1, root: root, commitments: block.GetBlobKzgCommitments()}, time.Now().Add(time.Hour))
+
+		require.False(t, queue.holdable(root))
+	})
 }
 
 // A prioritised root in flight holds once, whatever the round does.

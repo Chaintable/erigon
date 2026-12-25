@@ -24,6 +24,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cmd/rpcdaemon/rpcdaemontest"
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/rpc"
@@ -59,7 +61,7 @@ func TestAppendRPCLogs(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := appendRPCLogs(tc.logs, tc.receiptLogs, nil, nil, blockTime, tc.maxResults)
+			got, err := appendRPCLogs(tc.logs, tc.receiptLogs, types.NewLogFilter(nil, nil), blockTime, tc.maxResults)
 			if tc.wantErr {
 				require.Nil(t, got)
 				var rpcErr rpc.Error
@@ -76,4 +78,36 @@ func TestAppendRPCLogs(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Every receipt of every block of the test chain carries the hash of its txn. Some blocks have
+// four or more txns, so on amd64 with AVX2 the four-lane keccak kernel runs.
+func TestGetBlockReceiptsTxnHashes(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	ctx := t.Context()
+	tx, err := m.DB.BeginTemporalRo(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	head, err := m.BlockReader.CurrentBlock(tx)
+	require.NoError(t, err)
+
+	maxTxns := 0
+	for num := uint64(1); num <= head.NumberU64(); num++ {
+		block, err := m.BlockReader.BlockByNumber(ctx, tx, num)
+		require.NoError(t, err)
+		want := []common.Hash{}
+		for _, txn := range block.Transactions() {
+			want = append(want, txn.Hash())
+		}
+		maxTxns = max(maxTxns, len(want))
+		receipts, err := api.GetBlockReceipts(ctx, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(num)))
+		require.NoError(t, err)
+		got := []common.Hash{}
+		for _, r := range receipts {
+			got = append(got, r.TransactionHash)
+		}
+		require.Equal(t, want, got, "block %d", num)
+	}
+	require.GreaterOrEqual(t, maxTxns, 4, "no block has four txns")
 }

@@ -81,7 +81,7 @@ func TestHTTPErrorResponseWithPut(t *testing.T) {
 }
 
 func TestHTTPErrorResponseWithMaxContentLength(t *testing.T) {
-	body := make([]rune, maxRequestContentLength+1)
+	body := make([]rune, MaxRequestContentLength+1)
 	confirmRequestValidationCode(t,
 		http.MethodPost, contentType, string(body), http.StatusRequestEntityTooLarge)
 }
@@ -119,14 +119,48 @@ func TestHTTPResponseWithEmptyGet(t *testing.T) {
 	confirmHTTPRequestYieldsStatusCode(t, http.MethodGet, "", "", http.StatusOK)
 }
 
-// This checks that maxRequestContentLength is not applied to the response of a request.
+func TestHTTPGetQueryRequiresJSONContentType(t *testing.T) {
+	srv := newTestServer(log.New())
+	defer srv.Stop()
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	for _, tc := range []struct {
+		name        string
+		contentType string
+		wantStatus  int
+	}{
+		{"none", "", http.StatusUnsupportedMediaType},
+		{"textPlain", "text/plain", http.StatusUnsupportedMediaType},
+		{"json", contentType, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, ts.URL+"/?method=test_rets", nil)
+			require.NoError(t, err)
+			if tc.contentType != "" {
+				req.Header.Set("Content-Type", tc.contentType)
+			}
+			resp, err := ts.Client().Do(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantStatus, resp.StatusCode, string(body))
+			if tc.wantStatus == http.StatusOK {
+				require.Contains(t, string(body), `"result":""`)
+			}
+		})
+	}
+}
+
+// This checks that MaxRequestContentLength is not applied to the response of a request.
 func TestHTTPRespBodyUnlimited(t *testing.T) {
 	if testing.Short() {
 		t.Skip()
 	}
 
 	logger := log.New()
-	const respLength = maxRequestContentLength * 3
+	const respLength = MaxRequestContentLength + 1
 
 	s := NewServer(50, false /* traceRequests */, false /* debugSingleRequests */, true, logger, 100)
 	defer s.Stop()
@@ -306,6 +340,65 @@ func TestOverloadedRequestGets503(t *testing.T) {
 			require.Equal(t, http.StatusServiceUnavailable, rec.Code, "body: %s", rec.Body.String())
 			require.Contains(t, rec.Body.String(), ErrMsgServerOverloaded)
 		})
+	}
+}
+
+type batchOverloadService struct{ both sync.WaitGroup }
+
+func (s *batchOverloadService) Reject(context.Context) (string, error) {
+	s.both.Done()
+	s.both.Wait()
+	return "", kv.ErrReadTxLimitExceeded
+}
+
+func TestParallelBatchOverloadFlag(t *testing.T) {
+	srv := NewServer(50, false, false, false, log.Root(), 100)
+	defer srv.Stop()
+	svc := &batchOverloadService{}
+	svc.both.Add(2)
+	require.NoError(t, srv.RegisterName("test", svc))
+
+	body := `[{"jsonrpc":"2.0","id":1,"method":"test_reject","params":[]},` +
+		`{"jsonrpc":"2.0","id":2,"method":"test_reject","params":[]}]`
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+
+	require.Equal(t, 2, strings.Count(rec.Body.String(), ErrMsgServerOverloaded), "body: %s", rec.Body.String())
+}
+
+func TestOverloadedBatchSetsNoStatusAfterBody(t *testing.T) {
+	srv := NewServer(50, false, false, false, log.Root(), 100)
+	defer srv.Stop()
+	require.NoError(t, srv.RegisterName("test", new(overloadService)))
+
+	body := `[{"jsonrpc":"2.0","id":1,"method":"test_reject","params":[]}]`
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Contains(t, rec.Body.String(), ErrMsgServerOverloaded)
+	require.Empty(t, rec.Header().Get("Retry-After"))
+}
+
+func TestOverloadedNotificationGets503(t *testing.T) {
+	for _, body := range []string{
+		`{"jsonrpc":"2.0","method":"test_reject","params":[]}`,
+		`[{"jsonrpc":"2.0","method":"test_reject","params":[]}]`,
+	} {
+		srv := NewServer(50, false, false, false, log.Root(), 100)
+		require.NoError(t, srv.RegisterName("test", new(overloadService)))
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		srv.Stop()
+
+		require.Equal(t, http.StatusServiceUnavailable, rec.Code, body)
+		require.Equal(t, "1", rec.Header().Get("Retry-After"), body)
 	}
 }
 
@@ -662,7 +755,7 @@ func TestHTTPBodyBudget(t *testing.T) {
 	for range 2 {
 		pr, pw := io.Pipe()
 		pipes = append(pipes, pw)
-		served.Go(func() { srv.ServeHTTP(httptest.NewRecorder(), newRequest(pr, maxRequestContentLength)) })
+		served.Go(func() { srv.ServeHTTP(httptest.NewRecorder(), newRequest(pr, MaxRequestContentLength)) })
 		go func() { _, _ = pw.Write(make([]byte, sent)) }()
 	}
 	require.Eventually(t, func() bool { return srv.ingress.used.Load() == srv.ingress.limit }, 5*time.Second, time.Millisecond)
@@ -700,7 +793,7 @@ func TestHTTPDeclaredBodyIsChargedAsRead(t *testing.T) {
 	pr, pw := io.Pipe()
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", pr)
 	req.Header.Set("Content-Type", contentType)
-	req.ContentLength = maxRequestContentLength
+	req.ContentLength = MaxRequestContentLength
 	served := make(chan struct{})
 	go func() {
 		defer close(served)
@@ -722,8 +815,8 @@ func TestHTTPDeclaredBodyIsChargedAsRead(t *testing.T) {
 func TestHTTPUndeclaredBodyBudget(t *testing.T) {
 	srv := newTestServer(log.New())
 	defer srv.Stop()
-	srv.ingress.limit = maxRequestContentLength
-	require.True(t, srv.ingress.acquire(maxRequestContentLength)) // another body holds the whole budget
+	srv.ingress.limit = MaxRequestContentLength
+	require.True(t, srv.ingress.acquire(MaxRequestContentLength)) // another body holds the whole budget
 
 	serve := func(size int) *httptest.ResponseRecorder {
 		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(echoRequest(size)))
@@ -741,9 +834,60 @@ func TestHTTPUndeclaredBodyBudget(t *testing.T) {
 	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
 	require.Contains(t, rec.Body.String(), ErrMsgServerOverloaded)
 
-	srv.ingress.release(maxRequestContentLength)
+	srv.ingress.release(MaxRequestContentLength)
 	rec = serve(int(smallBodyLimit) + 1)
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.Contains(t, rec.Body.String(), `"result"`)
 	require.Zero(t, srv.ingress.used.Load())
+}
+
+func TestHTTPGetQueryWithInvalidIDIsAParseError(t *testing.T) {
+	srv := newTestServer(log.New())
+	defer srv.Stop()
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/?method=test_rets&id=not-json", nil)
+	req.Header.Set("Content-Type", contentType)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	require.Contains(t, rec.Body.String(), "-32700")
+}
+
+func TestHTTPUnsubscribeReportsUnknownSubscription(t *testing.T) {
+	srv := newTestServer(log.New())
+	defer srv.Stop()
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	body := `{"jsonrpc":"2.0","id":1,"method":"nftest_unsubscribe","params":["0x1"]}`
+	req, err := http.NewRequestWithContext(t.Context(), "POST", ts.URL, strings.NewReader(body))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := ts.Client().Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	var msg jsonrpcMessage
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&msg))
+	require.NotNil(t, msg.Error)
+	require.Equal(t, ErrSubscriptionNotFound.Error(), msg.Error.Message)
+}
+
+func TestHTTPRequestValidationContentTypes(t *testing.T) {
+	for _, tc := range []struct {
+		contentType string
+		want        int
+	}{
+		{"application/json; charset=utf-8", 0},
+		{"Application/JSON", 0},
+		{"application/json-rpc", 0},
+		{"application/jsonrequest", 0},
+		{"application/json;", 0},
+		{"application/jsonx", http.StatusUnsupportedMediaType},
+		{"text/plain", http.StatusUnsupportedMediaType},
+	} {
+		t.Run(tc.contentType, func(t *testing.T) {
+			confirmRequestValidationCode(t, http.MethodPost, tc.contentType, "", tc.want)
+		})
+	}
 }

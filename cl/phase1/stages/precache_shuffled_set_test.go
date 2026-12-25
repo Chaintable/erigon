@@ -19,6 +19,7 @@ package stages
 import (
 	"encoding/binary"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/stretchr/testify/require"
@@ -27,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/core/caches"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/phase1/core/state/shuffling"
 	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -74,6 +76,31 @@ func preCacheTestState(t *testing.T, cfg *clparams.BeaconChainConfig, validators
 	return s
 }
 
+func TestPreCacheNextShuffledValidatorSetReadsTheStateBeforeReturning(t *testing.T) {
+	useFreshPrecacheValidatorCaches(t)
+	cfg := &clparams.MainnetBeaconConfig
+	head := preCacheTestState(t, cfg, 50_000, 0xa1)
+	other := preCacheTestState(t, cfg, 40_000, 0xb2)
+
+	ref, err := head.Copy()
+	require.NoError(t, err)
+	epoch := state.Epoch(ref) + 1
+	root, err := ref.GetBlockRootAtSlot((epoch-1)*cfg.SlotsPerEpoch - 1)
+	require.NoError(t, err)
+	mix := ref.GetRandaoMix(int((epoch + cfg.EpochsPerHistoricalVector - cfg.MinSeedLookahead - 1) % cfg.EpochsPerHistoricalVector))
+	indicies := ref.GetActiveValidatorsIndices(epoch)
+	want := shuffling.ComputeShuffledIndicies(cfg, mix, make([]uint32, len(indicies)), indicies, epoch*cfg.SlotsPerEpoch)
+
+	require.Eventually(t, func() bool { return !workingPreCacheNextShuffledValidatorSet.Load() }, 10*time.Second, time.Millisecond)
+	preCacheNextShuffledValidatorSet(log.Root(), &Cfg{beaconCfg: cfg}, head)
+	require.NoError(t, other.CopyInto(head))
+	require.Eventually(t, func() bool { return !workingPreCacheNextShuffledValidatorSet.Load() }, 10*time.Second, time.Millisecond)
+
+	got, ok := caches.ShuffledIndiciesCacheGlobal.Get(epoch, root)
+	require.True(t, ok)
+	require.Equal(t, want, got)
+}
+
 func TestPrecacheDecisionRootMatchesBoundaryState(t *testing.T) {
 	useFreshPrecacheValidatorCaches(t)
 	cfg := &clparams.MainnetBeaconConfig
@@ -99,7 +126,9 @@ func TestPrecacheDecisionRootMatchesBoundaryState(t *testing.T) {
 	root, err := advanced.GetBlockRootAtSlot(boundary.Slot())
 	require.NoError(t, err)
 	require.Equal(t, common.Hash(wantRoot), root)
-	preCacheShuffledSetForEpoch(log.Root(), cfg, advanced, epoch)
+	in, ok := shuffleInputForEpoch(log.Root(), cfg, advanced, epoch)
+	require.True(t, ok)
+	preCacheShuffledSet(in)
 
 	cachedActive, ok := caches.ActiveValidatorsCacheGlobal.Get(epoch, root)
 	require.True(t, ok)
@@ -130,7 +159,8 @@ func TestPrecachePromotesLookaheadShuffle(t *testing.T) {
 	blockRoot, err := head.GetBlockRootAtSlot(boundarySlot)
 	require.NoError(t, err)
 
-	preCacheShuffledSetForEpoch(log.Root(), cfg, head, epoch)
+	_, ok = shuffleInputForEpoch(log.Root(), cfg, head, epoch)
+	require.False(t, ok)
 	main, ok := caches.ShuffledIndiciesCacheGlobal.Get(epoch, blockRoot)
 	require.True(t, ok)
 	require.Same(t, unsafe.SliceData(lookahead), unsafe.SliceData(main))
@@ -222,7 +252,7 @@ func TestTotalActiveBalanceIsNotSharedAcrossBranchesForkedInPreviousEpoch(t *tes
 				want = branches.lowerTotal
 			}
 
-			preCacheActiveValidatorsForEpoch(polluter, epoch, branches.cacheRoot)
+			preCacheActiveValidatorsForEpoch(polluter, epoch, branches.cacheRoot, common.Hash{})
 			if tc.copyVictim {
 				var err error
 				victim, err = victim.Copy()

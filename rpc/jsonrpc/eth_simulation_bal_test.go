@@ -389,6 +389,105 @@ func TestSimulateV1TouchedEmptyAccountIsRemovedBeforeNextCall(t *testing.T) {
 	require.Equal(t, absent, authorizationGasUsed(t, "genesis"))
 }
 
+func TestSimulateV1SystemCallBlockHash(t *testing.T) {
+	m, _, bankAddr := fundedBankGenesis(t, chain.TestChainOsakaConfig)
+	pack, err := m.GenerateChain(1, nil)
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(pack))
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+
+	code := hexutil.Bytes{byte(vm.CALLER), byte(vm.PUSH20)}
+	systemAddress := params.SystemAddress.Value()
+	code = append(code, systemAddress[:]...)
+	code = append(code, byte(vm.EQ), byte(vm.PUSH1), 0x23, byte(vm.JUMPI),
+		byte(vm.PUSH0), byte(vm.CALLDATALOAD), byte(vm.SLOAD), byte(vm.PUSH0), byte(vm.MSTORE),
+		byte(vm.PUSH1), 32, byte(vm.PUSH0), byte(vm.RETURN),
+		byte(vm.JUMPDEST), byte(vm.PUSH1), 2, byte(vm.NUMBER), byte(vm.SUB), byte(vm.BLOCKHASH),
+		byte(vm.NUMBER), byte(vm.SSTORE), byte(vm.STOP))
+	beaconRoots := params.BeaconRootsAddress.Value()
+	readSlot := func(slot byte) ethapi.CallArgs {
+		input := hexutil.Bytes(common.LeftPadBytes([]byte{slot}, 32))
+		return ethapi.CallArgs{From: &bankAddr, To: &beaconRoots, Input: &input}
+	}
+	result, err := api.SimulateV1(t.Context(), SimulationRequest{
+		BlockStateCalls: []SimulatedBlock{
+			{
+				StateOverrides: &ethapi.StateOverrides{params.BeaconRootsAddress: {Code: &code}},
+				Calls:          []ethapi.CallArgs{readSlot(2)},
+			},
+			{BlockOverrides: &ethapi.BlockOverrides{Number: (*hexutil.U256)(uint256.NewInt(4))}, Calls: []ethapi.CallArgs{readSlot(3), readSlot(4)}},
+		},
+	}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+	require.NoError(t, err)
+	require.Len(t, result, 3)
+	require.Len(t, result[0].Calls, 1)
+	require.Equal(t, m.Genesis.Hash().Hex(), result[0].Calls[0].ReturnData)
+	require.NotNil(t, result[0].Hash)
+	require.Len(t, result[2].Calls, 2)
+	require.Equal(t, pack.Blocks[0].Hash().Hex(), result[2].Calls[0].ReturnData)
+	require.Equal(t, result[0].Hash.Hex(), result[2].Calls[1].ReturnData)
+}
+
+func TestSimulateV1WithdrawalSystemCallBlockHash(t *testing.T) {
+	m, _, bankAddr := fundedBankGenesis(t, chain.TestChainOsakaConfig)
+	pack, err := m.GenerateChain(1, nil)
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(pack))
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	code := hexutil.Bytes{byte(vm.CALLER), byte(vm.PUSH20)}
+	systemAddress := params.SystemAddress.Value()
+	code = append(code, systemAddress[:]...)
+	code = append(code, byte(vm.EQ), byte(vm.PUSH1), 0x22, byte(vm.JUMPI),
+		byte(vm.PUSH0), byte(vm.SLOAD), byte(vm.PUSH0), byte(vm.MSTORE), byte(vm.PUSH1), 32, byte(vm.PUSH0), byte(vm.RETURN),
+		byte(vm.JUMPDEST), byte(vm.PUSH1), 2, byte(vm.NUMBER), byte(vm.SUB), byte(vm.BLOCKHASH), byte(vm.PUSH0), byte(vm.SSTORE), byte(vm.STOP))
+	address := params.WithdrawalRequestAddress.Value()
+	result, err := api.SimulateV1(t.Context(), SimulationRequest{BlockStateCalls: []SimulatedBlock{
+		{StateOverrides: &ethapi.StateOverrides{params.WithdrawalRequestAddress: {Code: &code}}},
+		{Calls: []ethapi.CallArgs{{From: &bankAddr, To: &address}}},
+	}}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+	require.NoError(t, err)
+	require.Len(t, result, 2)
+	require.Len(t, result[1].Calls, 1)
+	require.Equal(t, m.Genesis.Hash().Hex(), result[1].Calls[0].ReturnData)
+}
+
+func TestSimulateV1SystemCallBlockHashOverrides(t *testing.T) {
+	m, _, bankAddr := fundedBankGenesis(t, chain.TestChainOsakaConfig)
+	pack, err := m.GenerateChain(2, nil)
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(pack))
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	for _, tc := range []struct {
+		name   string
+		offset byte
+		block  uint64
+		base   rpc.BlockNumber
+	}{
+		{"older", 2, 0, 1},
+		{"parent", 1, 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code := hexutil.Bytes{
+				byte(vm.CALLDATASIZE), byte(vm.ISZERO), byte(vm.PUSH1), 0x0d, byte(vm.JUMPI),
+				byte(vm.PUSH1), tc.offset, byte(vm.NUMBER), byte(vm.SUB), byte(vm.BLOCKHASH), byte(vm.PUSH0), byte(vm.SSTORE), byte(vm.STOP),
+				byte(vm.JUMPDEST), byte(vm.PUSH0), byte(vm.SLOAD), byte(vm.PUSH0), byte(vm.MSTORE), byte(vm.PUSH1), 32, byte(vm.PUSH0), byte(vm.RETURN),
+			}
+			want := common.HexToHash("0x123456")
+			overrides := map[uint64]common.Hash{tc.block: want}
+			address := params.BeaconRootsAddress.Value()
+			result, err := api.SimulateV1(t.Context(), SimulationRequest{BlockStateCalls: []SimulatedBlock{{
+				BlockOverrides: &ethapi.BlockOverrides{BlockHash: &overrides},
+				StateOverrides: &ethapi.StateOverrides{params.BeaconRootsAddress: {Code: &code}},
+				Calls:          []ethapi.CallArgs{{From: &bankAddr, To: &address}},
+			}}}, rpc.BlockNumberOrHashWithNumber(tc.base))
+			require.NoError(t, err)
+			require.Len(t, result, 1)
+			require.Len(t, result[0].Calls, 1)
+			require.Equal(t, want.Hex(), result[0].Calls[0].ReturnData)
+		})
+	}
+}
+
 func TestSimulateV1SystemCallSelfDestructKeepsBalanceWithoutCalls(t *testing.T) {
 	m, _, bankAddr := fundedBankGenesis(t, chain.AllProtocolChanges)
 	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
@@ -448,44 +547,4 @@ func systemContractsGenesis(t *testing.T, cfg *chain.Config) (*execmoduletester.
 	}
 	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{Config: cfg, Alloc: alloc, GasLimit: 60_000_000}), execmoduletester.WithKey(bankKey))
 	return m, bankKey, bankAddr
-}
-
-// A historical override equal to the base but not to head must still reach the root of a later BAL block.
-func TestSimulateV1HistoricalOverrideEqualToBaseAcrossAmsterdam(t *testing.T) {
-	cfg := chain.AllProtocolChanges.Copy()
-	cfg.AmsterdamTime = common.NewUint64(15)
-	changed := common.HexToAddress("0x00000000000000000000000000000000c0ffee30")
-	to := common.HexToAddress("0x00000000000000000000000000000000c0ffee31")
-	bankKey, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
-	require.NoError(t, err)
-	signer := types.LatestSignerForChainID(cfg.ChainID)
-	send := func(b *blockgen.BlockGen, bank, recipient common.Address) {
-		txn, err := types.SignTx(&types.DynamicFeeTransaction{
-			CommonTx: types.CommonTx{Nonce: b.TxNonce(bank), To: &recipient, Value: *uint256.NewInt(1), GasLimit: 21_000},
-			ChainID:  *uint256.MustFromBig(cfg.ChainID.ToBig()),
-			FeeCap:   *uint256.NewInt(1_000_000_000_000),
-		}, *signer, bankKey)
-		require.NoError(t, err)
-		b.AddTx(txn)
-	}
-	base := types.GenesisAccount{Balance: big.NewInt(5)}
-
-	m, bankAddr := contractGenesis(t, cfg, changed, base)
-	head, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) { send(b, bankAddr, changed) })
-	require.NoError(t, err)
-	require.NoError(t, m.InsertChain(head))
-
-	oracle, _ := contractGenesis(t, cfg, changed, base)
-	wants, err := oracle.GenerateChain(2, func(_ int, b *blockgen.BlockGen) { send(b, bankAddr, to) })
-	require.NoError(t, err)
-	require.Less(t, wants.Blocks[0].Time(), *cfg.AmsterdamTime)
-	require.GreaterOrEqual(t, wants.Blocks[1].Time(), *cfg.AmsterdamTime)
-
-	five := (*hexutil.U256)(uint256.NewInt(5))
-	sameAsBase := &ethapi.StateOverrides{accounts.InternAddress(changed): {Balance: &five}}
-	got := simulateAsGenerated(t, m, wants.Blocks, bankAddr, rpc.BlockNumberOrHashWithNumber(0), simulateAsGeneratedOptions{stateOverrides: sameAsBase})
-	require.Nil(t, got[0].BlockAccessListHash)
-	require.NotNil(t, got[1].BlockAccessListHash)
-	require.Equal(t, wants.Blocks[0].Root(), got[0].StateRoot)
-	require.Equal(t, wants.Blocks[1].Root(), got[1].StateRoot)
 }

@@ -17,10 +17,12 @@
 package das
 
 import (
+	"bytes"
 	"context"
 	"maps"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -58,6 +60,15 @@ func (r bodyReader) ReadBeaconBlockBodyBySlot(_ context.Context, _ kv.Tx, slot u
 	}
 	return r.blocks[slot], nil
 }
+
+type forkChoiceBlocks map[common.Hash]*cltypes.SignedBeaconBlock
+
+func (f forkChoiceBlocks) GetBlock(root common.Hash) (*cltypes.SignedBeaconBlock, bool) {
+	block, ok := f[root]
+	return block, ok
+}
+
+func (forkChoiceBlocks) Slot() uint64 { return 0 }
 
 // backfillFixture is an archive node at currentSlot whose canonical chain holds the given blocks.
 // complete holds the slots whose columns are already stored. held holds the blocks fork choice
@@ -247,24 +258,26 @@ func TestBackfillCustodyColumnsMergesWaitingRequests(t *testing.T) {
 // Forward sync stores its blocks before the fork choice stage marks them canonical, so the
 // backfill waits until the canonical chain reaches the end of its range.
 func TestBackfillCustodyColumnsWaitsForTheCanonicalChain(t *testing.T) {
-	f := newBackfillFixture(t, 100, map[uint64]*cltypes.SignedBeaconBlock{
-		10: blockWithBlobs(t, 10, true),
-	}, nil)
-	f.d.blockReader.(bodyReader).blocks[14] = blockWithBlobs(t, 14, true)
-	marked := make(chan error, 1)
-	go func() {
-		time.Sleep(300 * time.Millisecond)
-		marked <- f.d.indiciesDB.Update(t.Context(), func(tx kv.RwTx) error {
-			return beacon_indicies.MarkRootCanonical(tx, 14, common.Hash{14, 0xab})
-		})
-	}()
+	synctest.Test(t, func(t *testing.T) {
+		f := newBackfillFixture(t, 100, map[uint64]*cltypes.SignedBeaconBlock{
+			10: blockWithBlobs(t, 10, true),
+		}, nil)
+		f.d.blockReader.(bodyReader).blocks[14] = blockWithBlobs(t, 14, true)
+		marked := make(chan error, 1)
+		go func() {
+			time.Sleep(300 * time.Millisecond)
+			marked <- f.d.indiciesDB.Update(t.Context(), func(tx kv.RwTx) error {
+				return beacon_indicies.MarkRootCanonical(tx, 14, common.Hash{14, 0xab})
+			})
+		}()
 
-	start := time.Now()
-	f.d.backfillCustodyColumns(t.Context(), 10, 14)
+		start := time.Now()
+		f.d.backfillCustodyColumns(t.Context(), 10, 14)
 
-	require.NoError(t, <-marked)
-	require.GreaterOrEqual(t, time.Since(start), 300*time.Millisecond)
-	require.Equal(t, []uint64{10, 14}, f.queuedSlots())
+		require.NoError(t, <-marked)
+		require.GreaterOrEqual(t, time.Since(start), 300*time.Millisecond)
+		require.Equal(t, []uint64{10, 14}, f.queuedSlots())
+	})
 }
 
 func gloasBlockWithBlobs(t *testing.T, slot uint64) *cltypes.SignedBeaconBlock {
@@ -535,18 +548,16 @@ func TestBackfillCustodyColumnsSideBranchBlocksDoNotStallCanonicalBlocks(t *test
 		"only side-branch roots are left: half of the bound, from the newest slots")
 }
 
-// The stored header may carry a signature fork choice never checked, as a block is stored before
-// fork choice validates it, so the queued signature comes from the block fork choice accepted.
-func TestBackfillCustodyColumnsTakesTheSideBranchSignatureFromForkChoice(t *testing.T) {
+func TestBackfillCustodyColumnsTakesTheSideBranchSignatureFromTheStoredHeader(t *testing.T) {
 	f := newBackfillFixture(t, 100, map[uint64]*cltypes.SignedBeaconBlock{
 		12: blockWithBlobs(t, 12, true),
 	}, nil)
 	side := blockWithBlobs(t, 12, true)
 	side.Block.ProposerIndex = 1
-	side.Signature = common.Bytes96{9, 9, 9}
+	stored := common.Bytes96{1, 2, 3}
+	side.Signature = stored
 	sideRoot := f.storeSideBranchBlock(t, side)
-	accepted := common.Bytes96{1, 2, 3}
-	side.Signature = accepted
+	side.Signature = common.Bytes96{9, 9, 9} // the fork graph holds a copy that was not checked
 
 	f.d.backfillCustodyColumns(t.Context(), 12, 12)
 
@@ -554,30 +565,29 @@ func TestBackfillCustodyColumnsTakesTheSideBranchSignatureFromForkChoice(t *test
 	entry := f.d.blocksToCheckSync.entries[sideRoot]
 	f.d.blocksToCheckSync.mu.Unlock()
 	require.NotNil(t, entry)
-	require.Equal(t, accepted, entry.block.BlockSignature())
+	require.Equal(t, stored, entry.block.BlockSignature())
 }
 
-// pendingForkChoice holds blocks whose import has not finished, so it has no header for them.
-type pendingForkChoice struct{ forkChoiceBlocks }
-
-func (pendingForkChoice) GetHeader(common.Hash) (*cltypes.BeaconBlockHeader, bool) {
-	return nil, false
-}
-
-// Fork choice holds a block while its state transition runs, before its signature is checked, so
-// the walk queues only side-branch blocks fork choice accepted.
-func TestBackfillCustodyColumnsSkipsSideBranchBlocksForkChoiceDidNotAccept(t *testing.T) {
+// An error on one side-branch root skips that root only.
+func TestBackfillCustodyColumnsSkipsOnlyTheSideBranchBlockThatCannotBeRead(t *testing.T) {
 	f := newBackfillFixture(t, 100, map[uint64]*cltypes.SignedBeaconBlock{
 		12: blockWithBlobs(t, 12, true),
 	}, nil)
-	side := blockWithBlobs(t, 12, true)
-	side.Block.ProposerIndex = 1
-	f.storeSideBranchBlock(t, side)
-	f.d.forkChoice = pendingForkChoice{f.held}
+	var sideRoots []common.Hash
+	for proposer := uint64(1); proposer <= 2; proposer++ {
+		side := blockWithBlobs(t, 12, true)
+		side.Block.ProposerIndex = proposer
+		sideRoots = append(sideRoots, f.storeSideBranchBlock(t, side))
+	}
+	slices.SortFunc(sideRoots, func(a, b common.Hash) int { return bytes.Compare(a[:], b[:]) })
+	unreadable, readable := sideRoots[0], sideRoots[1] // the walk reads roots in key order
+	require.NoError(t, f.d.indiciesDB.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Put(kv.BeaconBlockHeaders, unreadable[:], []byte{1})
+	}))
 
 	f.d.backfillCustodyColumns(t.Context(), 12, 12)
 
-	require.Equal(t, []common.Hash{f.roots[12]}, f.queuedRoots())
+	require.ElementsMatch(t, []common.Hash{f.roots[12], readable}, f.queuedRoots())
 }
 
 // Once the queue holds its half of the room, the side pass reads no slot.

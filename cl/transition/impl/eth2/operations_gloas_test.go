@@ -142,6 +142,15 @@ func TestProcessExecutionPayloadEnvelopeValidatingMachineRejectsInvalidSignature
 	require.EqualError(t, err, "ProcessExecutionPayloadEnvelope: invalid envelope signature")
 }
 
+func TestProcessExecutionPayloadEnvelopeValidatingMachineRejectsHugeBuilderIndex(t *testing.T) {
+	s, envelope := validProcessExecutionPayloadEnvelopeFixture(t)
+	envelope.Message.BuilderIndex = 1 << 63
+
+	err := transition.ValidatingMachine.ProcessExecutionPayloadEnvelope(s, envelope)
+
+	require.ErrorContains(t, err, "invalid builder index")
+}
+
 func validProcessExecutionPayloadEnvelopeFixture(t *testing.T) (*state.CachingBeaconState, *cltypes.SignedExecutionPayloadEnvelope) {
 	t.Helper()
 	cfg := clparams.MainnetBeaconConfig
@@ -390,23 +399,4 @@ func TestProcessVoluntaryExitRejectsBuilderIndex(t *testing.T) {
 	})
 
 	require.Error(t, err)
-}
-
-func newTestProposerSlashing(slot, proposerIndex uint64) *cltypes.ProposerSlashing {
-	return &cltypes.ProposerSlashing{
-		Header1: &cltypes.SignedBeaconBlockHeader{
-			Header: &cltypes.BeaconBlockHeader{
-				Slot:          slot,
-				ProposerIndex: proposerIndex,
-				BodyRoot:      common.HexToHash("0x01"),
-			},
-		},
-		Header2: &cltypes.SignedBeaconBlockHeader{
-			Header: &cltypes.BeaconBlockHeader{
-				Slot:          slot,
-				ProposerIndex: proposerIndex,
-				BodyRoot:      common.HexToHash("0x02"),
-			},
-		},
-	}
 }

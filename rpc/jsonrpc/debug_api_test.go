@@ -22,10 +22,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"math/big"
 	"reflect"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/davecgh/go-spew/spew"
 	"github.com/holiman/uint256"
@@ -42,6 +47,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/kvcache"
 	"github.com/erigontech/erigon/db/kv/order"
+	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
 	"github.com/erigontech/erigon/db/kv/stream"
 	"github.com/erigontech/erigon/db/rawdb"
@@ -52,15 +58,19 @@ import (
 	"github.com/erigontech/erigon/execution/execmodule"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/protocol"
+	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
+	"github.com/erigontech/erigon/execution/tracing"
+	"github.com/erigontech/erigon/execution/tracing/tracers"
 	tracersConfig "github.com/erigontech/erigon/execution/tracing/tracers/config"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
+	"github.com/erigontech/erigon/execution/vm/program"
 	"github.com/erigontech/erigon/node/direct"
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 	"github.com/erigontech/erigon/node/gointerfaces/txpoolproto"
@@ -342,10 +352,134 @@ func TestTraceGasUsageAcrossRPCPaths(t *testing.T) {
 		callConfig.TxIndex = new(hexutil.Uint(i))
 		var callTrace traceGasUsage
 		readGasTrace(t, &callTrace, func(stream *jsonstream.Stream) error {
-			return api.TraceCall(m.Ctx, call, &block, &callConfig, stream)
+			return api.TraceCall(m.Ctx, call, &block, (*DebugTraceCallConfig)(&callConfig), stream)
 		})
 		require.Equal(t, txnTrace, callTrace, "call %d", i)
 		require.Equal(t, txnTrace, manyTraces[0][i], "call-many %d", i)
+	}
+}
+
+// revertingContractOverride replaces the code gasTracingTestChain's transactions call with a REVERT.
+func revertingContractOverride() *tracersConfig.TraceConfig {
+	tracer := "callTracer"
+	reverting := hexutil.Bytes{byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.REVERT)}
+	return &tracersConfig.TraceConfig{Tracer: &tracer, StateOverrides: &ethapi.StateOverrides{
+		accounts.InternAddress(common.HexToAddress("0x2000")): {Code: &reverting},
+	}}
+}
+
+type callTraceError struct {
+	Error string `json:"error"`
+}
+
+func TestTraceBlockSeesStateOverrides(t *testing.T) {
+	m, _, calls := gasTracingTestChain(t)
+	api := newDebugApiForTest(m)
+	var traces []struct {
+		Result callTraceError `json:"result"`
+	}
+	readGasTrace(t, &traces, func(stream *jsonstream.Stream) error {
+		return api.TraceBlockByNumber(m.Ctx, 1, revertingContractOverride(), stream)
+	})
+	require.Len(t, traces, len(calls))
+	for i, trace := range traces {
+		require.Equal(t, "execution reverted", trace.Result.Error, "transaction %d", i)
+	}
+}
+
+func TestTraceTransactionSeesStateOverrides(t *testing.T) {
+	m, generated, _ := gasTracingTestChain(t)
+	api := newDebugApiForTest(m)
+	var trace callTraceError
+	readGasTrace(t, &trace, func(stream *jsonstream.Stream) error {
+		return api.TraceTransaction(m.Ctx, generated.Blocks[0].Transactions()[0].Hash(), revertingContractOverride(), stream)
+	})
+	require.Equal(t, "execution reverted", trace.Error)
+}
+
+// The struct logger puts the error of an exceptional halt on the step of the halting opcode, with
+// gasCost 0 and no stateGasCost, also when the halt is found while the opcode runs. A REVERT that
+// completes, and the CALL whose callee halts, have no error.
+func TestTraceCallStructLoggerHaltedStep(t *testing.T) {
+	m, _, calls := gasTracingTestChain(t)
+	api := newDebugApiForTest(m)
+	block := rpc.BlockNumberOrHashWithNumber(1)
+	call := calls[0]
+	call.Nonce, call.Data = nil, nil
+	callee := common.HexToAddress("0x3000")
+	for _, tc := range []struct {
+		name   string
+		code   hexutil.Bytes // code of the frame whose last step is checked
+		gas    uint32        // gas the caller forwards; zero runs code in the root frame
+		static bool          // the caller uses STATICCALL
+		op     string
+		halted bool
+		cost   uint64 // gasCost of a step that completes
+	}{
+		{name: "invalid jump", code: hexutil.Bytes{byte(vm.PUSH1), 5, byte(vm.JUMP)}, gas: 100_000, op: "JUMP", halted: true},
+		{name: "invalid jump in the root frame", code: hexutil.Bytes{byte(vm.PUSH1), 5, byte(vm.JUMP)}, op: "JUMP", halted: true},
+		{name: "INVALID", code: hexutil.Bytes{byte(vm.INVALID)}, gas: 100_000, op: "INVALID", halted: true},
+		{name: "return data out of bounds", code: hexutil.Bytes{byte(vm.PUSH1), 1, byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.RETURNDATACOPY)}, gas: 100_000, op: "RETURNDATACOPY", halted: true},
+		{name: "TSTORE in a static call", code: hexutil.Bytes{byte(vm.PUSH1), 1, byte(vm.PUSH0), byte(vm.TSTORE), byte(vm.STOP)}, gas: 100_000, static: true, op: "TSTORE", halted: true},
+		{name: "memory out of gas", code: hexutil.Bytes{byte(vm.PUSH1), 1, byte(vm.PUSH4), 0x0f, 0xff, 0xff, 0xff, byte(vm.MSTORE)}, gas: 100_000, op: "MSTORE", halted: true},
+		{name: "state gas out of gas", code: hexutil.Bytes{byte(vm.PUSH1), 1, byte(vm.PUSH0), byte(vm.SSTORE), byte(vm.STOP)}, gas: 50_000, op: "SSTORE", halted: true},
+		{name: "completed REVERT", code: hexutil.Bytes{byte(vm.PUSH1), 32, byte(vm.PUSH0), byte(vm.REVERT)}, gas: 100_000, op: "REVERT", cost: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			overrides := ethapi.StateOverrides{accounts.InternAddress(*call.To): {Code: &tc.code}}
+			depth := 1
+			if tc.gas != 0 {
+				caller, callOp := hexutil.Bytes{byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0)}, vm.STATICCALL
+				if !tc.static {
+					caller, callOp = append(caller, byte(vm.PUSH0)), vm.CALL // the value
+				}
+				caller = append(caller, byte(vm.PUSH2), 0x30, 0x00, byte(vm.PUSH3), byte(tc.gas>>16), byte(tc.gas>>8), byte(tc.gas),
+					byte(callOp), byte(vm.POP), byte(vm.STOP))
+				overrides = ethapi.StateOverrides{accounts.InternAddress(*call.To): {Code: &caller}, accounts.InternAddress(callee): {Code: &tc.code}}
+				depth = 2
+			}
+			var trace struct {
+				Failed     bool                         `json:"failed"`
+				StructLogs []map[string]json.RawMessage `json:"structLogs"`
+			}
+			readGasTrace(t, &trace, func(stream *jsonstream.Stream) error {
+				return api.TraceCall(m.Ctx, call, &block, &DebugTraceCallConfig{StateOverrides: &overrides}, stream)
+			})
+			require.Equal(t, depth == 1, trace.Failed)
+			var last map[string]json.RawMessage
+			for _, step := range trace.StructLogs {
+				if string(step["depth"]) == fmt.Sprint(depth) {
+					last = step
+				} else {
+					require.NotContains(t, step, "error", "a step of the caller")
+				}
+			}
+			require.Equal(t, `"`+tc.op+`"`, string(last["op"]))
+			require.NotContains(t, last, "stateGasCost")
+			if tc.halted {
+				var msg string
+				require.NoError(t, json.Unmarshal(last["error"], &msg))
+				require.NotEmpty(t, msg)
+				require.JSONEq(t, `0`, string(last["gasCost"]))
+				return
+			}
+			require.NotContains(t, last, "error")
+			require.JSONEq(t, fmt.Sprint(tc.cost), string(last["gasCost"]))
+		})
+	}
+}
+
+func TestTraceCallManySeesStateOverrides(t *testing.T) {
+	m, _, calls := gasTracingTestChain(t)
+	api := newDebugApiForTest(m)
+	var traces [][]callTraceError
+	readGasTrace(t, &traces, func(stream *jsonstream.Stream) error {
+		return api.TraceCallMany(m.Ctx, []Bundle{{Transactions: calls}}, StateContext{BlockNumber: rpc.BlockNumberOrHashWithNumber(1), TransactionIndex: new(0)}, revertingContractOverride(), stream)
+	})
+	require.Len(t, traces, 1)
+	require.Len(t, traces[0], len(calls))
+	for i, trace := range traces[0] {
+		require.Equal(t, "execution reverted", trace.Error, "call %d", i)
 	}
 }
 
@@ -549,33 +683,43 @@ func TestTraceBlockPrestateDiffAfterSelfdestruct(t *testing.T) {
 	api := newDebugApiForTest(m)
 	tracer, tracerConfig := "prestateTracer", json.RawMessage(`{"diffMode":true}`)
 	config := &tracersConfig.TraceConfig{Tracer: &tracer, TracerConfig: &tracerConfig}
-	var blockTraces []struct {
-		Result json.RawMessage `json:"result"`
-	}
-	readGasTrace(t, &blockTraces, func(stream *jsonstream.Stream) error {
-		return api.TraceBlockByNumber(m.Ctx, 1, config, stream)
-	})
 	block := generated.Blocks[0]
-	require.Len(t, blockTraces, len(block.Transactions()))
-	for i, txn := range block.Transactions() {
-		var txnTrace json.RawMessage
-		readGasTrace(t, &txnTrace, func(stream *jsonstream.Stream) error {
-			return api.TraceTransaction(m.Ctx, txn.Hash(), config, stream)
-		})
-		require.JSONEq(t, string(txnTrace), string(blockTraces[i].Result), "transaction %d", i)
-	}
-
-	var diff struct {
-		Post map[common.Address]struct {
-			Balance *hexutil.U256 `json:"balance"`
-		} `json:"post"`
-	}
-	require.NoError(t, json.Unmarshal(blockTraces[1].Result, &diff))
-	post, ok := diff.Post[coinbase]
-	require.True(t, ok, "%s", blockTraces[1].Result)
 	tip := new(uint256.Int).Sub(gasPrice, block.BaseFee())
 	tip.Mul(tip, uint256.NewInt(generated.Receipts[0][1].GasUsed))
-	require.Equal(t, (*hexutil.U256)(tip), post.Balance)
+	// One CPU replays the block on one shared state; more trace each transaction
+	// on its own.
+	for _, tc := range []struct {
+		name string
+		cpus int
+	}{{"sequential", 1}, {"parallel", 16}} {
+		t.Run(tc.name, func(t *testing.T) {
+			withReplayCPUs(t, tc.cpus)
+			var blockTraces []struct {
+				Result json.RawMessage `json:"result"`
+			}
+			readGasTrace(t, &blockTraces, func(stream *jsonstream.Stream) error {
+				return api.TraceBlockByNumber(m.Ctx, 1, config, stream)
+			})
+			require.Len(t, blockTraces, len(block.Transactions()))
+			for i, txn := range block.Transactions() {
+				var txnTrace json.RawMessage
+				readGasTrace(t, &txnTrace, func(stream *jsonstream.Stream) error {
+					return api.TraceTransaction(m.Ctx, txn.Hash(), config, stream)
+				})
+				require.JSONEq(t, string(txnTrace), string(blockTraces[i].Result), "transaction %d", i)
+			}
+
+			var diff struct {
+				Post map[common.Address]struct {
+					Balance *hexutil.U256 `json:"balance"`
+				} `json:"post"`
+			}
+			require.NoError(t, json.Unmarshal(blockTraces[1].Result, &diff))
+			post, ok := diff.Post[coinbase]
+			require.True(t, ok, "%s", blockTraces[1].Result)
+			require.Equal(t, (*hexutil.U256)(tip), post.Balance)
+		})
+	}
 }
 
 func TestTraceTransaction(t *testing.T) {
@@ -678,7 +822,7 @@ func TestTraceErrorPathsWriteNoStream(t *testing.T) {
 			}
 			buf, s := newStream()
 			blockNr := rpc.BlockNumberOrHashWithNumber(1)
-			err := api.TraceCall(m.Ctx, traceCallArgs, &blockNr, cfg, s)
+			err := api.TraceCall(m.Ctx, traceCallArgs, &blockNr, (*DebugTraceCallConfig)(cfg), s)
 			require.Error(t, err)
 			require.NoError(t, s.Flush())
 			require.Empty(t, buf.Bytes(), "stream must be empty on execution error so handler omits result field")
@@ -700,7 +844,7 @@ func TestTraceErrorPathsWriteNoStream(t *testing.T) {
 	t.Run("TraceCall_bad_timeout", func(t *testing.T) {
 		buf, s := newStream()
 		blockNr := rpc.BlockNumberOrHashWithNumber(1)
-		err := api.TraceCall(m.Ctx, traceCallArgs, &blockNr, badTimeoutCfg, s)
+		err := api.TraceCall(m.Ctx, traceCallArgs, &blockNr, (*DebugTraceCallConfig)(badTimeoutCfg), s)
 		require.Error(t, err)
 		require.NoError(t, s.Flush())
 		require.Empty(t, buf.Bytes(), "stream must be empty on AssembleTracer error so handler omits result field")
@@ -718,7 +862,7 @@ func callDebugTraceCall(t *testing.T, api *DebugAPIImpl, args ethapi.CallArgs, o
 
 	var buf bytes.Buffer
 	s := jsonstream.New(&buf)
-	err := api.TraceCall(context.Background(), args, nil, &tracersConfig.TraceConfig{
+	err := api.TraceCall(context.Background(), args, nil, &DebugTraceCallConfig{
 		BlockOverrides: overrides,
 	}, s)
 	require.NoError(t, err)
@@ -819,7 +963,7 @@ func TestPricedBlobsCompareFeeCapToBlobBaseFeeOverride(t *testing.T) {
 
 	t.Run("fee cap below the override", func(t *testing.T) {
 		var buf bytes.Buffer
-		err := c.debugAPI().TraceCall(context.Background(), argsWithFeeCap(10), nil, &tracersConfig.TraceConfig{
+		err := c.debugAPI().TraceCall(context.Background(), argsWithFeeCap(10), nil, &DebugTraceCallConfig{
 			BlockOverrides: blobBaseFee(11),
 		}, jsonstream.New(&buf))
 		require.ErrorIs(t, err, protocol.ErrMaxFeePerBlobGas)
@@ -1523,8 +1667,9 @@ func TestAccountAt(t *testing.T) {
 	})
 	t.Run("large transaction index", func(t *testing.T) {
 		result, err := api.AccountAt(m.Ctx, blockHash10, 1024, contract)
-		require.NoError(t, err)
-		require.Equal(t, 42, int(result.Nonce))
+		var invalidParams *rpc.InvalidParamsError
+		require.ErrorAs(t, err, &invalidParams)
+		require.Nil(t, result)
 	})
 	t.Run("not existing addr", func(t *testing.T) {
 		require := require.New(t)
@@ -1532,6 +1677,24 @@ func TestAccountAt(t *testing.T) {
 		require.NoError(err)
 		require.Equal(0, int(results.Nonce))
 	})
+}
+
+func TestAccountAtKeepsCodeAfterLaterWrites(t *testing.T) {
+	m, _, contractAddr, _ := chainWithDeployedContract(t)
+	api := NewPrivateDebugAPI(newBaseApiReadingCodeFromTx(m), m.DB, nil, &rpccfg.DebugApiConfig{})
+	var blockHash common.Hash
+	require.NoError(t, m.DB.View(m.Ctx, func(tx kv.Tx) error {
+		var err error
+		blockHash, _, err = m.BlockReader.CanonicalHash(m.Ctx, tx, 3)
+		return err
+	}))
+
+	result, err := api.AccountAt(m.Ctx, blockHash, 0, contractAddr)
+	require.NoError(t, err)
+	require.NotEmpty(t, result.Code)
+
+	overwriteFreedCodePages(t, m)
+	require.Equal(t, result.CodeHash, crypto.Keccak256Hash(result.Code))
 }
 
 func TestGetBadBlocks(t *testing.T) {
@@ -2152,4 +2315,514 @@ func TestSetHeadCanonicalCleanup(t *testing.T) {
 	restoredHead, err := rpchelper.GetLatestBlockNumber(roTx)
 	require.NoError(t, err)
 	require.Equal(t, head, restoredHead, "chain head should be restored after UpdateForkChoice")
+}
+
+func TestCallRejectsTxIndexOutOfBlock(t *testing.T) {
+	m, _, calls := gasTracingTestChain(t)
+	api, debugApi := newCallManyApisForTest(m)
+	block := rpc.BlockNumberOrHashWithNumber(1)
+	var invalidParams *rpc.InvalidParamsError
+	for _, txIndex := range []int{-5, len(calls) + 1, 500} {
+		stateCtx := StateContext{BlockNumber: block, TransactionIndex: &txIndex}
+		t.Run(fmt.Sprintf("debug_traceCallMany/%d", txIndex), func(t *testing.T) {
+			err := debugApi.TraceCallMany(m.Ctx, []Bundle{{Transactions: calls}}, stateCtx, nil, jsonstream.New(&bytes.Buffer{}))
+			require.ErrorAs(t, err, &invalidParams)
+		})
+		t.Run(fmt.Sprintf("eth_callMany/%d", txIndex), func(t *testing.T) {
+			_, err := api.CallMany(m.Ctx, []Bundle{{Transactions: calls}}, stateCtx, nil, nil)
+			require.ErrorAs(t, err, &invalidParams)
+		})
+		if txIndex < 0 {
+			continue
+		}
+		t.Run(fmt.Sprintf("debug_traceCall/%d", txIndex), func(t *testing.T) {
+			config := &tracersConfig.TraceConfig{TxIndex: new(hexutil.Uint(txIndex))}
+			err := debugApi.TraceCall(m.Ctx, calls[0], &block, (*DebugTraceCallConfig)(config), jsonstream.New(&bytes.Buffer{}))
+			require.ErrorAs(t, err, &invalidParams)
+		})
+	}
+
+	txCount := len(calls)
+	stateCtx := StateContext{BlockNumber: block, TransactionIndex: &txCount}
+	_, err := api.CallMany(m.Ctx, []Bundle{{Transactions: calls}}, stateCtx, nil, nil)
+	require.NoError(t, err)
+	require.NoError(t, debugApi.TraceCallMany(m.Ctx, []Bundle{{Transactions: calls}}, stateCtx, nil, jsonstream.New(&bytes.Buffer{})))
+	config := &tracersConfig.TraceConfig{TxIndex: new(hexutil.Uint(txCount))}
+	require.NoError(t, debugApi.TraceCall(m.Ctx, calls[0], &block, (*DebugTraceCallConfig)(config), jsonstream.New(&bytes.Buffer{})))
+
+	t.Run("debug_traceCallMany/negative_index_without_bounds", func(t *testing.T) {
+		require.NoError(t, m.DB.Update(m.Ctx, func(tx kv.RwTx) error {
+			return tx.Delete(kv.MaxTxNum, hexutil.EncodeTs(1))
+		}))
+		stateCtx := StateContext{BlockNumber: block, TransactionIndex: new(int(-2))}
+		err := debugApi.TraceCallMany(m.Ctx, []Bundle{{Transactions: calls}}, stateCtx, nil, jsonstream.New(&bytes.Buffer{}))
+		require.ErrorAs(t, err, &invalidParams)
+	})
+}
+
+func TestTraceCallSetupErrors(t *testing.T) {
+	m, aheadHash := newHeaderAheadTester(t)
+	var hash common.Hash
+	require.NoError(t, m.DB.View(m.Ctx, func(tx kv.Tx) error {
+		var err error
+		hash, err = rawdb.ReadCanonicalHash(tx, 1)
+		return err
+	}))
+	readErr := errors.New("test read failure")
+	for _, tc := range []struct {
+		name      string
+		block     rpc.BlockNumberOrHash
+		configure func(*BaseAPI)
+		message   string
+		cause     error
+	}{
+		{
+			name: "unknown_block", block: rpc.BlockNumberOrHashWithNumber(overlayRaceChainSize + 2),
+			message: "get block number: ",
+		},
+		{
+			name: "not_executed", block: rpc.BlockNumberOrHashWithHash(aheadHash, true),
+			message: "not executed",
+		},
+		{
+			name: "reader_error", block: rpc.BlockNumberOrHashWithNumber(1),
+			configure: func(api *BaseAPI) {
+				api._txNumReader = api._txNumReader.WithCustomReadTxNumFunc(rejectTxNumsAboveIndex{err: readErr})
+			},
+			message: "create state reader: ", cause: readErr,
+		},
+		{
+			name: "header_error", block: rpc.BlockNumberOrHashWithNumber(1),
+			configure: func(api *BaseAPI) {
+				api._blockReader = failHeaderReadBlockReader{FullBlockReader: api._blockReader, hash: hash, blockNumber: 1, err: readErr}
+			},
+			message: fmt.Sprintf("could not fetch header 1(%x): ", hash), cause: readErr,
+		},
+		{
+			name: "missing_header", block: rpc.BlockNumberOrHashWithNumber(1),
+			configure: func(api *BaseAPI) {
+				api._blockReader = hideHeaderBlockReader{FullBlockReader: api._blockReader, blockNumber: 1}
+			},
+			message: fmt.Sprintf("block 1(%x) not found", hash),
+		},
+	} {
+		for _, endpoint := range []string{"traceCall", "traceCallMany"} {
+			t.Run(tc.name+"/"+endpoint, func(t *testing.T) {
+				api := newDebugApiForTest(m)
+				if tc.configure != nil {
+					tc.configure(api.BaseAPI)
+				}
+				args := ethapi.CallArgs{From: &m.Address, To: &m.Address, Gas: new(hexutil.Uint64(100_000))}
+				var output bytes.Buffer
+				stream := jsonstream.New(&output)
+				var err error
+				if endpoint == "traceCall" {
+					err = api.TraceCall(m.Ctx, args, &tc.block, nil, stream)
+				} else {
+					err = api.TraceCallMany(m.Ctx, []Bundle{{Transactions: []ethapi.CallArgs{args}}}, StateContext{BlockNumber: tc.block}, nil, stream)
+				}
+				require.ErrorContains(t, err, tc.message)
+				if tc.cause != nil {
+					require.ErrorIs(t, err, tc.cause)
+				}
+				if notExecuted, ok := errors.AsType[*rpchelper.BlockNotExecutedError](err); ok {
+					require.EqualError(t, err, notExecuted.Error())
+				}
+				require.Empty(t, stream.Buffer())
+				require.Empty(t, output.Bytes())
+			})
+		}
+	}
+}
+
+func TestTraceCallRejectsTxIndexOutOfLatestBlock(t *testing.T) {
+	m, _, calls := gasTracingTestChain(t)
+	_, debugApi := newCallManyApisForTest(m)
+	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
+	var invalidParams *rpc.InvalidParamsError
+	for _, txIndex := range []int{-5, 500} {
+		stateCtx := StateContext{BlockNumber: latest, TransactionIndex: &txIndex}
+		err := debugApi.TraceCallMany(m.Ctx, []Bundle{{Transactions: calls}}, stateCtx, nil, jsonstream.New(&bytes.Buffer{}))
+		require.ErrorAs(t, err, &invalidParams, "debug_traceCallMany %d", txIndex)
+	}
+	config := &tracersConfig.TraceConfig{TxIndex: new(hexutil.Uint(500))}
+	err := debugApi.TraceCall(m.Ctx, calls[0], &latest, (*DebugTraceCallConfig)(config), jsonstream.New(&bytes.Buffer{}))
+	require.ErrorAs(t, err, &invalidParams)
+}
+
+// An explicit transaction index selects the state before that transaction, also in the head block.
+func TestTraceCallTxIndexSelectsPreStateAtHead(t *testing.T) {
+	key, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	require.NoError(t, err)
+	bank := crypto.PubkeyToAddress(key.PublicKey)
+	contract := common.HexToAddress("0x00000000000000000000000000000000c0ffee20")
+	// With calldata: SSTORE(0, CALLDATALOAD(0)). Always: return SLOAD(0).
+	code := []byte{
+		byte(vm.CALLDATASIZE), byte(vm.ISZERO), byte(vm.PUSH1), 0x0B, byte(vm.JUMPI),
+		byte(vm.PUSH1), 0x00, byte(vm.CALLDATALOAD), byte(vm.PUSH1), 0x00, byte(vm.SSTORE),
+		byte(vm.JUMPDEST), byte(vm.PUSH1), 0x00, byte(vm.SLOAD), byte(vm.PUSH1), 0x00, byte(vm.MSTORE),
+		byte(vm.PUSH1), 0x20, byte(vm.PUSH1), 0x00, byte(vm.RETURN),
+	}
+	word := func(v uint64) hexutil.Bytes { return common.LeftPadBytes(new(big.Int).SetUint64(v).Bytes(), 32) }
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{
+		Config: chain.TestChainOsakaConfig,
+		Alloc: types.GenesisAlloc{
+			bank:     {Balance: new(big.Int).Exp(big.NewInt(10), big.NewInt(20), nil)},
+			contract: {Balance: new(big.Int), Code: code},
+		},
+	}), execmoduletester.WithKey(key))
+	signer := types.LatestSignerForChainID(m.ChainConfig.ChainID)
+	chainPack, err := m.GenerateChain(2, func(i int, b *blockgen.BlockGen) {
+		if i > 0 {
+			return
+		}
+		for _, v := range []uint64{1, 2} {
+			txn, err := types.SignTx(&types.DynamicFeeTransaction{
+				CommonTx: types.CommonTx{Nonce: b.TxNonce(bank), To: &contract, GasLimit: 100_000, Data: word(v)},
+				ChainID:  *uint256.MustFromBig(m.ChainConfig.ChainID.ToBig()),
+				FeeCap:   *uint256.NewInt(1_000_000_000_000),
+			}, *signer, key)
+			require.NoError(t, err)
+			b.AddTx(txn)
+		}
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(chainPack.Slice(0, 1)))
+	_, debugApi := newCallManyApisForTest(m)
+
+	tracer := "callTracer"
+	gas := hexutil.Uint64(100_000)
+	read := ethapi.CallArgs{From: &bank, To: &contract, Gas: &gas}
+	traceCall := func(block rpc.BlockNumberOrHash, txIndex *int) string {
+		config := &tracersConfig.TraceConfig{Tracer: &tracer}
+		if txIndex != nil {
+			config.TxIndex = new(hexutil.Uint(*txIndex))
+		}
+		var trace struct{ Output string }
+		readGasTrace(t, &trace, func(stream *jsonstream.Stream) error {
+			return debugApi.TraceCall(m.Ctx, read, &block, (*DebugTraceCallConfig)(config), stream)
+		})
+		return trace.Output
+	}
+	traceCallMany := func(block rpc.BlockNumberOrHash, txIndex *int) string {
+		var traces [][]struct{ Output string }
+		readGasTrace(t, &traces, func(stream *jsonstream.Stream) error {
+			stateCtx := StateContext{BlockNumber: block, TransactionIndex: txIndex}
+			return debugApi.TraceCallMany(m.Ctx, []Bundle{{Transactions: []ethapi.CallArgs{read}}}, stateCtx, &tracersConfig.TraceConfig{Tracer: &tracer}, stream)
+		})
+		require.Len(t, traces, 1)
+		require.Len(t, traces[0], 1)
+		return traces[0][0].Output
+	}
+	check := func(t *testing.T, block rpc.BlockNumberOrHash) {
+		preState, postState := word(1).String(), word(2).String()
+		require.Equal(t, preState, traceCall(block, new(1)), "debug_traceCall txIndex 1")
+		require.Equal(t, preState, traceCallMany(block, new(1)), "debug_traceCallMany transactionIndex 1")
+		require.Equal(t, postState, traceCall(block, nil), "debug_traceCall without txIndex")
+		require.Equal(t, postState, traceCallMany(block, nil), "debug_traceCallMany without transactionIndex")
+		require.Equal(t, postState, traceCallMany(block, new(-1)), "debug_traceCallMany transactionIndex -1")
+	}
+
+	blockHash := chainPack.Blocks[0].Hash()
+	t.Run("head/latest", func(t *testing.T) { check(t, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)) })
+	t.Run("head/number", func(t *testing.T) { check(t, rpc.BlockNumberOrHashWithNumber(1)) })
+	t.Run("head/hash", func(t *testing.T) { check(t, rpc.BlockNumberOrHashWithHash(blockHash, true)) })
+
+	require.NoError(t, m.InsertChain(chainPack.Slice(1, 2)))
+	t.Run("older/number", func(t *testing.T) { check(t, rpc.BlockNumberOrHashWithNumber(1)) })
+	t.Run("older/hash", func(t *testing.T) { check(t, rpc.BlockNumberOrHashWithHash(blockHash, true)) })
+}
+
+func TestIndexedTraceRejectsPrunedHistoryAtForkchoiceHead(t *testing.T) {
+	apis, chainInfo := setupPhysicallyPrunedHistory(t, prunedHistoryConfig{mode: prune.Mode{
+		Initialised: true, History: prunedHistoryDistance, Blocks: prune.KeepAllBlocksPruneMode,
+	}})
+	ctx := t.Context()
+	require.NoError(t, apis.rwDB.Update(ctx, func(tx kv.RwTx) error {
+		rawdb.WriteForkchoiceHead(tx, chainInfo.old.hash)
+		return nil
+	}))
+	tx, err := apis.debug.db.BeginTemporalRo(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	head, err := rpchelper.GetLatestBlockNumber(tx)
+	require.NoError(t, err)
+	require.Equal(t, chainInfo.old.num, head)
+	require.Less(t, head, chainInfo.head)
+	require.NoError(t, rpchelper.CheckBlockExecuted(tx, chainInfo.head))
+	_, err = rpchelper.CreateHistoryStateReader(ctx, tx, head, 0, apis.debug._txNumReader)
+	require.ErrorIs(t, err, state.ErrPruned)
+
+	for _, selector := range []struct {
+		name  string
+		block rpc.BlockNumberOrHash
+	}{
+		{"latest", rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)},
+		{"number", rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(head))},
+		{"hash", rpc.BlockNumberOrHashWithHash(chainInfo.old.hash, true)},
+	} {
+		for _, endpoint := range []string{"traceCall", "traceCallMany"} {
+			t.Run(selector.name+"/"+endpoint, func(t *testing.T) {
+				bundles, simulate := pruneGatingBundle(head)
+				simulate.BlockNumber = selector.block
+				simulate.TransactionIndex = new(0)
+				config := &tracersConfig.TraceConfig{TxIndex: new(hexutil.Uint(0)), Tracer: new("callTracer")}
+				var output bytes.Buffer
+				stream := jsonstream.New(&output)
+				var err error
+				if endpoint == "traceCall" {
+					err = apis.debug.TraceCall(ctx, bundles[0].Transactions[0], &selector.block, (*DebugTraceCallConfig)(config), stream)
+				} else {
+					err = apis.debug.TraceCallMany(ctx, bundles, simulate, config, stream)
+				}
+				require.ErrorIs(t, err, state.ErrPruned)
+				require.ErrorContains(t, err, fmt.Sprintf("requested block %d", head))
+				require.Empty(t, output.Bytes())
+				require.Empty(t, stream.Buffer(), "history must be checked before trace output starts")
+			})
+		}
+	}
+}
+
+type recordingCodeStore map[string]int
+
+func (s recordingCodeStore) GetCodeByHash(h []byte) ([]byte, bool) {
+	s[string(h)]++
+	return nil, false
+}
+
+type codeSharingCache struct {
+	kvcache.Cache
+	store recordingCodeStore
+}
+
+func (c codeSharingCache) CodeByHash() state.CodeByHash { return c.store }
+
+func TestTraceBlockLooksUpSharedCodeByHash(t *testing.T) {
+	m, chain, _ := rpcdaemontest.CreateTestExecModule(t)
+	cache := codeSharingCache{Cache: kvcache.New(kvcache.DefaultCoherentConfig), store: recordingCodeStore{}}
+	baseApi := NewBaseApi(nil, cache, m.BlockReader, m.Engine, &rpccfg.BaseApiConfig{Dirs: m.Dirs})
+	api := NewPrivateDebugAPI(baseApi, m.DB, nil, &rpccfg.DebugApiConfig{})
+
+	for n := rpc.BlockNumber(1); n <= rpc.BlockNumber(chain.Length()); n++ {
+		var buf bytes.Buffer
+		s := jsonstream.New(&buf)
+		require.NoError(t, api.TraceBlockByNumber(m.Ctx, n, &tracersConfig.TraceConfig{}, s))
+		require.NoError(t, s.Flush())
+	}
+	require.NotEmpty(t, cache.store, "a block replay must look committed code up in the shared store")
+}
+
+// opcodeCount is what one instance of the opcodeCounter test tracer saw: every opcode, and the opcodes seen up to its
+// first Stop, which AssembleTracer calls at the trace timeout, or when the transaction ends.
+type opcodeCount struct {
+	ops, opsAtStop atomic.Int64
+	stopReason     atomic.Pointer[error]
+}
+
+var (
+	registerOpcodeCounter sync.Once
+	opcodeCountsMu        sync.Mutex
+	opcodeCounts          []*opcodeCount
+)
+
+type opcodeHookKey struct{}
+
+func onHundredthOpcode(ctx context.Context, run func()) context.Context {
+	return context.WithValue(ctx, opcodeHookKey{}, run)
+}
+
+// useOpcodeCounter registers the opcodeCounter tracer and forgets the counts of earlier traces.
+func useOpcodeCounter() {
+	registerOpcodeCounter.Do(func() {
+		tracers.RegisterLookup(false, func(name string, ctx *tracers.Context, _ json.RawMessage) (*tracers.Tracer, error) {
+			if name != "opcodeCounter" {
+				return nil, errors.New("not opcodeCounter")
+			}
+			c := new(opcodeCount)
+			c.opsAtStop.Store(-1)
+			opcodeCountsMu.Lock()
+			opcodeCounts = append(opcodeCounts, c)
+			opcodeCountsMu.Unlock()
+			onOpcode, _ := ctx.Ctx.Value(opcodeHookKey{}).(func())
+			return &tracers.Tracer{
+				Hooks: &tracing.Hooks{OnOpcodeV2: func(uint64, byte, mdgas.MdGas, mdgas.MdGasCost, tracing.OpContext, []byte, int, error) {
+					if c.ops.Add(1) == 100 && onOpcode != nil {
+						onOpcode()
+					}
+				}},
+				GetResult: func() (json.RawMessage, error) {
+					if reason := c.stopReason.Load(); reason != nil {
+						return nil, *reason // as the built-in tracers answer once stopped
+					}
+					return json.RawMessage(`{}`), nil
+				},
+				Stop: func(err error) {
+					if c.opsAtStop.CompareAndSwap(-1, c.ops.Load()) {
+						c.stopReason.Store(&err)
+					}
+				},
+			}, nil
+		})
+	})
+	opcodeCountsMu.Lock()
+	opcodeCounts = nil
+	opcodeCountsMu.Unlock()
+}
+
+// traceTimeoutLoop hashes 64 KiB per iteration until its gas runs out.
+var traceTimeoutLoop = program.New().Op(vm.JUMPDEST).Push(0xffff).Push(0).Op(vm.KECCAK256).Op(vm.POP).Push(0).Op(vm.JUMP).Bytes()
+
+// traceTimeoutChain has one block with two contract creations whose init code is traceTimeoutLoop, each with the
+// transaction gas cap.
+func traceTimeoutChain(t *testing.T) (*execmoduletester.ExecModuleTester, *types.Block, common.Address) {
+	t.Helper()
+	m, key, bank := systemContractsGenesis(t, chain.AllProtocolChanges.Copy())
+	signer := types.LatestSignerForChainID(m.ChainConfig.ChainID)
+	pack, err := m.GenerateChain(1, func(i int, b *blockgen.BlockGen) {
+		b.SetCoinbase(common.Address{1})
+		for nonce := range 2 {
+			txn, err := types.SignTx(types.NewContractCreation(uint64(nonce), uint256.NewInt(0), params.MaxTxnGasLimit, uint256.NewInt(10_000_000_000), traceTimeoutLoop), *signer, key)
+			require.NoError(t, err)
+			b.AddTx(txn)
+		}
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(pack))
+	return m, pack.TopBlock, bank
+}
+
+type slowTraceWriter struct{ delay time.Duration }
+
+func (w slowTraceWriter) Write(p []byte) (int, error) {
+	time.Sleep(w.delay)
+	return len(p), nil
+}
+
+// A trace timeout must stop the running transaction. Sequential replay must stop there too,
+// because the transaction that timed out leaves partial state.
+func TestTraceTimeoutStopsTheTransaction(t *testing.T) {
+	m, block, bank := traceTimeoutChain(t)
+	useOpcodeCounter()
+	counter := "opcodeCounter"
+	full := NewPrivateDebugAPI(NewBaseApi(nil, m.StateCache, m.BlockReader, m.Engine, &rpccfg.BaseApiConfig{Dirs: m.Dirs, EvmCallTimeout: 5 * time.Minute}), m.DB, nil, &rpccfg.DebugApiConfig{})
+	require.NoError(t, full.TraceTransaction(m.Ctx, block.Transactions()[0].Hash(), &tracersConfig.TraceConfig{Tracer: &counter}, jsonstream.New(io.Discard)))
+	require.Len(t, opcodeCounts, 1)
+	fullOps := opcodeCounts[0].ops.Load()
+	require.Greater(t, fullOps, int64(1000), "the control trace must run well past the 100th opcode")
+
+	const timeout = 20 * time.Millisecond
+	// Fake time advances while the trace is blocked. Sleeping past the deadline lets
+	// the cancellation callbacks finish before the EVM resumes.
+	const tracePause = 2 * timeout
+	api := NewPrivateDebugAPI(NewBaseApi(nil, m.StateCache, m.BlockReader, m.Engine, &rpccfg.BaseApiConfig{Dirs: m.Dirs, EvmCallTimeout: timeout}), m.DB, nil, &rpccfg.DebugApiConfig{})
+	gas := hexutil.Uint64(params.MaxTxnGasLimit)
+	data := hexutil.Bytes(traceTimeoutLoop)
+	call := ethapi.CallArgs{From: &bank, Gas: &gas, Data: &data}
+	at := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(block.NumberU64()))
+	for _, tc := range []struct {
+		name  string
+		cpus  int // block methods: 1 traces the transactions in turn, 16 in parallel
+		trace func(ctx context.Context, config *tracersConfig.TraceConfig, stream *jsonstream.Stream) error
+	}{
+		{name: "debug_traceTransaction", trace: func(ctx context.Context, config *tracersConfig.TraceConfig, stream *jsonstream.Stream) error {
+			return api.TraceTransaction(ctx, block.Transactions()[0].Hash(), config, stream)
+		}},
+		{name: "debug_traceCall", trace: func(ctx context.Context, config *tracersConfig.TraceConfig, stream *jsonstream.Stream) error {
+			return api.TraceCall(ctx, call, &at, (*DebugTraceCallConfig)(config), stream)
+		}},
+		{name: "debug_traceCallMany", trace: func(ctx context.Context, config *tracersConfig.TraceConfig, stream *jsonstream.Stream) error {
+			return api.TraceCallMany(ctx, []Bundle{{Transactions: []ethapi.CallArgs{call, call}}}, StateContext{BlockNumber: at}, config, stream)
+		}},
+		{name: "debug_traceBlockByNumber", cpus: 1, trace: func(ctx context.Context, config *tracersConfig.TraceConfig, stream *jsonstream.Stream) error {
+			return api.TraceBlockByNumber(ctx, rpc.BlockNumber(block.NumberU64()), config, stream)
+		}},
+		{name: "debug_traceBlockByHash", cpus: 1, trace: func(ctx context.Context, config *tracersConfig.TraceConfig, stream *jsonstream.Stream) error {
+			return api.TraceBlockByHash(ctx, block.Hash(), config, stream)
+		}},
+		{name: "debug_traceBlockByNumber parallel", cpus: 16, trace: func(ctx context.Context, config *tracersConfig.TraceConfig, stream *jsonstream.Stream) error {
+			return api.TraceBlockByNumber(ctx, rpc.BlockNumber(block.NumberU64()), config, stream)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.cpus > 0 {
+				withReplayCPUs(t, tc.cpus)
+			}
+			t.Run("opcodeCounter", func(t *testing.T) {
+				useOpcodeCounter()
+				var err error
+				synctest.Test(t, func(t *testing.T) {
+					ctx := onHundredthOpcode(t.Context(), func() { time.Sleep(tracePause) })
+					err = tc.trace(ctx, &tracersConfig.TraceConfig{Tracer: &counter}, jsonstream.New(io.Discard))
+				})
+				// Stop runs on a separate goroutine. synctest waits for it before returning.
+				for _, c := range opcodeCounts {
+					require.NotEqual(t, int64(-1), c.opsAtStop.Load(), "the tracer must receive Stop")
+					require.Less(t, c.ops.Load()-c.opsAtStop.Load(), fullOps/10, "opcodes run after the timeout")
+				}
+				if tc.cpus != 16 {
+					require.Len(t, opcodeCounts, 1, "no transaction is traced after the one that timed out")
+					require.Equal(t, int64(100), opcodeCounts[0].opsAtStop.Load(), "the deadline must fire during the first transaction")
+				}
+				require.EqualError(t, err, "execution timeout")
+			})
+			if tc.cpus == 16 { // the struct logger never takes the parallel path
+				return
+			}
+			t.Run("structLogger", func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					stream := jsonstream.New(slowTraceWriter{delay: tracePause})
+					require.EqualError(t, tc.trace(t.Context(), nil, stream), "execution timeout")
+				})
+			})
+		})
+	}
+}
+
+// TestTraceCancelStopsTheTransaction cancels the request while the traced loop runs: the request fails with the
+// cancellation, not as a timeout, and the loop stops soon after it.
+func TestTraceCancelStopsTheTransaction(t *testing.T) {
+	m, block, _ := traceTimeoutChain(t)
+	useOpcodeCounter()
+	counter := "opcodeCounter"
+	api := NewPrivateDebugAPI(NewBaseApi(nil, m.StateCache, m.BlockReader, m.Engine, &rpccfg.BaseApiConfig{Dirs: m.Dirs, EvmCallTimeout: 5 * time.Minute}), m.DB, nil, &rpccfg.DebugApiConfig{})
+	require.NoError(t, api.TraceTransaction(m.Ctx, block.Transactions()[0].Hash(), &tracersConfig.TraceConfig{Tracer: &counter}, jsonstream.New(io.Discard)))
+	require.Len(t, opcodeCounts, 1)
+	fullOps := opcodeCounts[0].ops.Load()
+
+	useOpcodeCounter()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		ctx = onHundredthOpcode(ctx, func() {
+			cancel()
+			// A separate goroutine stops the EVM. Let it finish before the next opcode.
+			synctest.Wait()
+		})
+		err := api.TraceTransaction(ctx, block.Transactions()[0].Hash(), &tracersConfig.TraceConfig{Tracer: &counter}, jsonstream.New(io.Discard))
+		require.ErrorIs(t, err, context.Canceled)
+	})
+	require.Len(t, opcodeCounts, 1)
+	require.Less(t, opcodeCounts[0].ops.Load(), fullOps/2, "opcodes run after the cancel")
+}
+
+// TestTraceBlockCancelInLastTransaction cancels a block trace while its last transaction runs: the request fails
+// with the cancellation and does not answer the cut block as complete.
+func TestTraceBlockCancelInLastTransaction(t *testing.T) {
+	withReplayCPUs(t, 2) // two Ps, but too few to take the parallel path
+	m, block, _ := traceTimeoutChain(t)
+	useOpcodeCounter()
+	counter := "opcodeCounter"
+	ctx, cancel := context.WithCancel(m.Ctx)
+	defer cancel()
+	var started atomic.Int32
+	ctx = onHundredthOpcode(ctx, func() {
+		if int(started.Add(1)) == len(block.Transactions()) {
+			cancel()
+		}
+	})
+	api := NewPrivateDebugAPI(NewBaseApi(nil, m.StateCache, m.BlockReader, m.Engine, &rpccfg.BaseApiConfig{Dirs: m.Dirs, EvmCallTimeout: 5 * time.Minute}), m.DB, nil, &rpccfg.DebugApiConfig{})
+	err := api.TraceBlockByHash(ctx, block.Hash(), &tracersConfig.TraceConfig{Tracer: &counter}, jsonstream.New(io.Discard))
+	require.ErrorIs(t, err, context.Canceled)
+	require.Len(t, opcodeCounts, len(block.Transactions()))
 }

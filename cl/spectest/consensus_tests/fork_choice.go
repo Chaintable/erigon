@@ -81,6 +81,10 @@ func (*forkChoiceSpectestEngine) ForkChoiceUpdate(context.Context, common.Hash, 
 	return nil, nil
 }
 
+func (*forkChoiceSpectestEngine) ForkChoiceUpdateHead(context.Context, common.Hash, common.Hash, common.Hash, clparams.StateVersion) (bool, error) {
+	return false, nil
+}
+
 func (*forkChoiceSpectestEngine) SupportInsertion() bool { return false }
 
 func (*forkChoiceSpectestEngine) InsertBlocks(context.Context, []*types.Block) error {
@@ -90,6 +94,10 @@ func (*forkChoiceSpectestEngine) InsertBlocks(context.Context, []*types.Block) e
 func (*forkChoiceSpectestEngine) InsertBlock(context.Context, *types.Block) error { return nil }
 
 func (*forkChoiceSpectestEngine) CurrentHeader(context.Context) (*types.Header, error) {
+	return nil, nil
+}
+
+func (*forkChoiceSpectestEngine) GetHeaderByHash(context.Context, common.Hash) (*types.Header, error) {
 	return nil, nil
 }
 
@@ -104,6 +112,10 @@ func (*forkChoiceSpectestEngine) GetBodiesByRange(context.Context, uint64, uint6
 }
 
 func (*forkChoiceSpectestEngine) GetBodiesByHashes(context.Context, []common.Hash) ([]*types.RawBody, error) {
+	return nil, nil
+}
+
+func (*forkChoiceSpectestEngine) GetPayloadBodiesByHash(context.Context, []common.Hash) ([]*engine_types.ExecutionPayloadBodyV2, error) {
 	return nil, nil
 }
 
@@ -352,6 +364,8 @@ func (b *ForkChoice) Run(t *testing.T, root fs.FS, c spectest.TestCase) (err err
 		localValidators, false, nil,
 	)
 	require.NoError(t, err)
+	// The fixtures do not include EIP-8560.
+	forkStore.AcceptAttesterSlashings()
 	forkStore.SetSynced(true)
 	forkStore.InitPeerDas(peerDas)
 
@@ -393,7 +407,7 @@ func (b *ForkChoice) Run(t *testing.T, root fs.FS, c spectest.TestCase) (err err
 				} else if len(step.Proofs) != blobs.Len() || len(step.Proofs) != blk.Block.Body.GetBlobKzgCommitments().Len() {
 					continue
 				}
-				blobSidecarService := services.NewBlobSidecarService(&clparams.MainnetBeaconConfig, forkStore, nil, ethClock, emitters, true)
+				blobSidecarService := services.NewBlobSidecarService(ctx, &clparams.MainnetBeaconConfig, forkStore, nil, ethClock, emitters, true)
 
 				blobs.Range(func(index int, value *cltypes.Blob, length int) bool {
 					var proof common.Bytes48
@@ -416,10 +430,9 @@ func (b *ForkChoice) Run(t *testing.T, root fs.FS, c spectest.TestCase) (err err
 					column := cltypes.NewDataColumnSidecar()
 					err := spectest.ReadSsz(root, c.Version(), filename+".ssz_snappy", column)
 					require.NoError(t, err, stepstr)
-					if das.VerifyDataColumnSidecar(column) && das.VerifyDataColumnSidecarInclusionProof(column) && das.VerifyDataColumnSidecarKZGProofs(column) {
-						// write to columnStorage
-						blockRoot, err := blk.Block.HashSSZ()
-						require.NoError(t, err)
+					blockRoot, err := blk.Block.HashSSZ()
+					require.NoError(t, err)
+					if das.VerifyDataColumnSidecarForBlock(column, blockRoot) && das.VerifyDataColumnSidecarKZGProofs(column) {
 						err = columnStorage.WriteColumnSidecars(ctx, blockRoot, int64(column.Index), column)
 						require.NoError(t, err)
 					} else {

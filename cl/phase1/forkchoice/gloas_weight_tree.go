@@ -84,7 +84,7 @@ func (t *gloasWeightTree) update(validatorIndex uint64) {
 		return
 	}
 	vi := int(validatorIndex)
-	if vi >= t.state.validatorSetSize || vi >= len(t.state.balances) {
+	if validatorIndex >= uint64(t.state.validatorSetSize) || validatorIndex >= uint64(len(t.state.balances)) {
 		return
 	}
 	t.applied = growGloasContributions(t.applied, vi+1)
@@ -141,14 +141,14 @@ func (t *gloasWeightTree) ensureTopology(root common.Hash) {
 			t.updateMissingRootVotes(current)
 		}
 
-		parentBlock, hasParentBlock := t.f.forkGraph.GetBlock(current)
+		parentBid := t.f.executionPayloadBid(current)
 		liveCount := 0
 		for _, child := range t.f.children(current) {
 			if _, hasHeader := t.f.forkGraph.GetHeader(child); !hasHeader {
 				continue
 			}
 			block, hasBlock := t.f.forkGraph.GetBlock(child)
-			if !hasBlock || block == nil {
+			if !hasBlock || block == nil || t.f.invalidPreGloasBlock(child, block.Version()) {
 				continue
 			}
 			if liveCount < len(node.children) {
@@ -164,11 +164,7 @@ func (t *gloasWeightTree) ensureTopology(root common.Hash) {
 				t.nodes[child] = childNode
 				t.updateMissingRootVotes(child)
 			}
-			if !hasParentBlock || parentBlock == nil {
-				childNode.parentPayloadStatus = cltypes.PayloadStatusEmpty
-			} else {
-				childNode.parentPayloadStatus = ParentPayloadStatusFromBids(parentBlock, block.Block)
-			}
+			childNode.parentPayloadStatus = parentPayloadStatusFromBid(parentBid, block.Block)
 			t.stack = append(t.stack, child)
 		}
 		node.children = node.children[:liveCount]
@@ -226,7 +222,7 @@ func (t *gloasWeightTree) addValidatorContribution(validatorIndex uint64, cs *ch
 
 func (t *gloasWeightTree) removeAppliedContribution(validatorIndex uint64) {
 	vi := int(validatorIndex)
-	if vi >= len(t.applied) || !t.applied[vi].set {
+	if validatorIndex >= uint64(len(t.applied)) || !t.applied[vi].set {
 		return
 	}
 	if t.applied[vi].direct {
@@ -350,6 +346,13 @@ func (t *gloasWeightTree) recompute(root common.Hash) {
 				node.fullWeight += childNode.pendingWeight
 			}
 		}
+		if node.fullWeight > 0 && t.f != nil && t.f.forkGraph != nil &&
+			(t.f.IsEnvelopeRejected(item.root) || t.f.forkGraph.IsBlockInvalid(item.root) || t.f.payloadExecutionHashInvalidated(item.root)) {
+			// Ancestors inherit pendingWeight. Clearing fullWeight alone would still
+			// count votes for the invalid FULL branch at every ancestor.
+			node.pendingWeight -= node.fullWeight
+			node.fullWeight = 0
+		}
 	}
 }
 
@@ -382,20 +385,20 @@ func (t *gloasWeightTree) GetProposerScore() uint64 {
 }
 
 func (t *gloasWeightTree) ShouldApplyProposerBoost() bool {
-	if t.boostKnown {
-		return t.boost
-	}
-	proposerBoostRoot := t.f.ProposerBoostRoot()
-	if proposerBoostRoot == (common.Hash{}) {
+	if !t.boostKnown {
+		t.boost = t.proposerBoostApplies(t.f.ProposerBoostRoot())
 		t.boostKnown = true
-		t.boost = false
+	}
+	return t.boost
+}
+
+func (t *gloasWeightTree) proposerBoostApplies(proposerBoostRoot common.Hash) bool {
+	if proposerBoostRoot == (common.Hash{}) {
 		return false
 	}
-	t.boost = t.f.shouldApplyProposerBoostGloasWith(proposerBoostRoot, func(root common.Hash) bool {
+	return t.f.shouldApplyProposerBoostGloasWith(proposerBoostRoot, func(root common.Hash) bool {
 		return t.f.isHeadWeakWith(root, t.state, t.headWeight)
 	})
-	t.boostKnown = true
-	return t.boost
 }
 
 // headWeight serves the prepared tree's O(1) aggregate for roots reached by the
@@ -406,6 +409,37 @@ func (t *gloasWeightTree) headWeight(root common.Hash) uint64 {
 		return t.GetAttestationScore(ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusPending})
 	}
 	return pendingAttestationScore(newWeightStoreFromCheckpointState(t.f, t.state))(root)
+}
+
+func (t *gloasWeightTree) snapshotWeights() map[common.Hash]uint64 {
+	if t.state == nil || t.allDirty || t.checkpoint != t.f.JustifiedCheckpoint() {
+		return nil
+	}
+	weights := make(map[common.Hash]uint64, len(t.topologySeen))
+	for root := range t.topologySeen {
+		weights[root] = t.GetAttestationScore(ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusPending})
+	}
+	proposerBoostRoot := t.f.ProposerBoostRoot()
+	score := t.GetProposerScore()
+	boostChecked := false
+	for root := proposerBoostRoot; root != (common.Hash{}); {
+		if weight, ok := weights[root]; ok {
+			if !boostChecked && !t.proposerBoostApplies(proposerBoostRoot) {
+				return weights
+			}
+			boostChecked = true
+			weights[root] = weight + score
+		}
+		if root == t.checkpoint.Root {
+			break
+		}
+		block, ok := t.f.forkGraph.GetBlock(root)
+		if !ok || block == nil {
+			break
+		}
+		root = block.Block.ParentRoot
+	}
+	return weights
 }
 
 func (t *gloasWeightTree) pruneFinalized(finalizedSlot uint64) {

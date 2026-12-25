@@ -31,6 +31,34 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 )
 
+func TestGetStateValidatorUnknownIndexIsNotFound(t *testing.T) {
+	_, blocks, _, _, postState, h, _, _, fcu, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
+	var err error
+	fcu.HeadVal, err = blocks[len(blocks)-1].Block.HashSSZ()
+	require.NoError(t, err)
+	fcu.HeadSlotVal = blocks[len(blocks)-1].Block.Slot
+	fcu.FinalizedSlotVal = fcu.HeadSlotVal + 1
+
+	server := httptest.NewServer(h.mux)
+	defer server.Close()
+	get := func(t *testing.T, stateID string, idx int) int {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL+"/eth/v1/beacon/states/"+stateID+"/validators/"+strconv.Itoa(idx), nil)
+		require.NoError(t, err)
+		resp, err := server.Client().Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		return resp.StatusCode
+	}
+	n := postState.ValidatorLength()
+	for _, stateID := range []string{"head", strconv.FormatUint(fcu.HeadSlotVal, 10)} {
+		t.Run(stateID, func(t *testing.T) {
+			require.Equal(t, http.StatusOK, get(t, stateID, n-1))
+			require.Equal(t, http.StatusNotFound, get(t, stateID, n))
+			require.Equal(t, http.StatusNotFound, get(t, stateID, n+10))
+		})
+	}
+}
+
 func TestGetLighthouseValidatorInclusionUnknownIndexReturnsNullData(t *testing.T) {
 	_, _, _, _, postState, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	fcu.FinalizedSlotVal = ^uint64(0)

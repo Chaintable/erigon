@@ -581,6 +581,33 @@ func TestHasEnvelopeUsesValidatedEnvelopeCache(t *testing.T) {
 	require.True(t, f.HasEnvelope(root))
 }
 
+func TestRejectedEnvelopeCannotBeReadOrReplaced(t *testing.T) {
+	for _, operation := range []string{"read", "replace"} {
+		t.Run(operation, func(t *testing.T) {
+			f := &forkGraphDisk{fs: afero.NewMemMapFs(), beaconCfg: &clparams.MainnetBeaconConfig}
+			root := common.Hash{1}
+			addEnvelopeTestBlock(f, root, 1)
+			envelope := testEnvelopeWithTransaction(root, []byte{1})
+			require.NoError(t, f.DumpEnvelopeOnDisk(root, envelope))
+			f.MarkPayloadAccepted(root, true)
+
+			require.True(t, f.RejectEnvelope(root))
+			require.False(t, f.HasEnvelope(root))
+			require.False(t, f.IsBlockInvalid(root))
+			require.True(t, f.IsPayloadUnavailable(root))
+			_, accepted := f.PayloadAccepted(root)
+			require.False(t, accepted)
+			if operation == "read" {
+				_, err := f.ReadEnvelopeFromDisk(root)
+				require.Error(t, err)
+			} else {
+				require.Error(t, f.DumpEnvelopeOnDisk(root, envelope))
+			}
+			require.False(t, f.HasEnvelope(root))
+		})
+	}
+}
+
 func TestDumpEnvelopeBeforePruneDoesNotSurvivePrune(t *testing.T) {
 	baseFs := afero.NewMemMapFs()
 	oldRoot := common.Hash{1}
@@ -1703,11 +1730,11 @@ func TestReadEnvelopeValidatesDecodedEnvelopeAgainstConfig(t *testing.T) {
 	writeEnvelopeTestFile(t, fs, root, clparams.GloasVersion, encoded)
 
 	_, err = f.ReadEnvelopeFromDisk(root)
-	require.ErrorContains(t, err, "withdrawals: list has 17 elements, max 1")
+	require.ErrorContains(t, err, "list too big")
 	require.False(t, f.HasEnvelope(root))
 }
 
-func TestReadEnvelopeRejectsRequestsPastConsensusLimitWithinDecoderGuard(t *testing.T) {
+func TestReadEnvelopeRejectsRequestsPastConsensusLimit(t *testing.T) {
 	fs := afero.NewMemMapFs()
 	cfg := clparams.MainnetBeaconConfig
 	cfg.MaxWithdrawalRequestsPerPayload = 1
@@ -1722,7 +1749,7 @@ func TestReadEnvelopeRejectsRequestsPastConsensusLimitWithinDecoderGuard(t *test
 	writeEnvelopeTestFile(t, fs, root, clparams.GloasVersion, encoded)
 
 	_, err = f.ReadEnvelopeFromDisk(root)
-	require.ErrorContains(t, err, "withdrawals")
+	require.ErrorContains(t, err, "list too big")
 	require.False(t, f.HasEnvelope(root))
 	_, invalid := f.invalidEnvelopes.Load(root)
 	require.True(t, invalid)
@@ -1947,7 +1974,10 @@ func TestDumpEnvelopeRejectsPrunedRoot(t *testing.T) {
 	addEnvelopeTestBlock(f, newRoot, 3)
 	require.NoError(t, afero.WriteFile(fs, getBeaconStateFilename(oldRoot), []byte{1}, 0o644))
 	require.NoError(t, afero.WriteFile(fs, getBeaconStateFilename(newRoot), []byte{1}, 0o644))
+	require.True(t, f.RejectEnvelope(oldRoot))
 	require.NoError(t, f.Prune(2))
+	require.False(t, f.IsEnvelopeRejected(oldRoot))
+	require.False(t, f.RejectEnvelope(oldRoot))
 
 	require.Error(t, f.DumpEnvelopeOnDisk(oldRoot, testEnvelopeWithTransaction(oldRoot, []byte{1})))
 	exists, err := afero.Exists(fs, getEnvelopeFilename(oldRoot))
@@ -1955,7 +1985,7 @@ func TestDumpEnvelopeRejectsPrunedRoot(t *testing.T) {
 	require.False(t, exists)
 }
 
-func TestDumpEnvelopeDoesNotApplyLegacyTransactionLimit(t *testing.T) {
+func TestDumpEnvelopeAppliesConfiguredTransactionLimit(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.MaxTransactionsPerPayload = 1
 	fs := afero.NewMemMapFs()
@@ -1969,10 +1999,13 @@ func TestDumpEnvelopeDoesNotApplyLegacyTransactionLimit(t *testing.T) {
 	envelope.Payload.Withdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(cfg.MaxWithdrawalsPerPayload), 44)
 	envelope.Payload.BlockAccessList = solid.NewByteListSSZ(cfg.MaxBytesPerTransaction)
 
+	require.ErrorContains(t, f.DumpEnvelopeOnDisk(root, &cltypes.SignedExecutionPayloadEnvelope{Message: envelope}), "too many transactions")
+
+	envelope.Payload.Transactions = solid.NewTransactionsSSZFromTransactions([][]byte{{1}})
 	require.NoError(t, f.DumpEnvelopeOnDisk(root, &cltypes.SignedExecutionPayloadEnvelope{Message: envelope}))
 	decoded, err := f.ReadEnvelopeFromDisk(root)
 	require.NoError(t, err)
-	require.Len(t, decoded.Message.Payload.Transactions.UnderlyngReference(), 2)
+	require.Len(t, decoded.Message.Payload.Transactions.UnderlyngReference(), 1)
 }
 
 func TestDumpEnvelopeAcceptsProtocolValidProgressiveDepositCount(t *testing.T) {

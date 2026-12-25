@@ -1,6 +1,7 @@
 package stages
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -10,11 +11,9 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/spf13/afero"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 
-	"github.com/erigontech/erigon/cl/beacon/beacon_router_configuration"
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
@@ -23,13 +22,10 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/execution_client/block_collector"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
-	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
-	"github.com/erigontech/erigon/cl/phase1/forkchoice/public_keys_registry"
-	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/rpc"
+	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
 	"github.com/erigontech/erigon/cl/sentinel/peers"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
-	"github.com/erigontech/erigon/cl/validator/validator_params"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/node/gointerfaces/sentinelproto"
@@ -59,42 +55,137 @@ func (*failingRequestSentinel) PeersInfo(context.Context, *sentinelproto.PeersIn
 // TestFetchBlocksFromReqRespPacesRetriesAfterRequestErrors checks that a failed block request is retried
 // after a pause. Retrying at once floods the peers with requests until the stage deadline.
 func TestFetchBlocksFromReqRespPacesRetriesAfterRequestErrors(t *testing.T) {
-	beaconCfg := clparams.MainnetBeaconConfig
-	sentinel := &failingRequestSentinel{}
-	clock := eth_clock.NewEthereumClock(0, common.Hash{}, &beaconCfg)
-	cfg := &Cfg{rpc: rpc.NewBeaconRpcP2P(t.Context(), sentinel, &beaconCfg, clock)}
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
+	synctest.Test(t, func(t *testing.T) {
+		beaconCfg := clparams.MainnetBeaconConfig
+		sentinel := &failingRequestSentinel{}
+		clock := eth_clock.NewEthereumClock(0, common.Hash{}, &beaconCfg)
+		cfg := &Cfg{rpc: rpc.NewBeaconRpcP2P(t.Context(), sentinel, &beaconCfg, clock)}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
 
-	_, err := fetchBlocksFromReqResp(ctx, cfg, 100, 10)
+		_, err := fetchBlocksFromReqResp(ctx, cfg, 100, 10)
 
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.Less(t, sentinel.calls.Load(), int64(10), "one second of failures must not turn into a request flood")
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Less(t, sentinel.calls.Load(), int64(10), "one second of failures must not turn into a request flood")
+	})
 }
 
 func TestStartFetchingBlocksMissedByGossipPacesSuccessfulPolls(t *testing.T) {
-	beaconCfg := clparams.MainnetBeaconConfig
-	beaconCfg.SecondsPerSlot = 1
-	sentinel := &chainTipBatchEnvelopeSentinel{}
-	clock := eth_clock.NewEthereumClock(uint64(time.Now().Unix())-100, common.Hash{}, &beaconCfg)
-	cfg := &Cfg{
-		beaconCfg:  &beaconCfg,
-		ethClock:   clock,
-		forkChoice: &forkchoice.ForkChoiceStore{},
-		rpc:        rpc.NewBeaconRpcP2P(t.Context(), sentinel, &beaconCfg, clock),
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-	defer cancel()
-	respCh := make(chan *peers.PeeredObject[[]*cltypes.SignedBeaconBlock], 1024)
-	go func() {
-		for range respCh {
+	synctest.Test(t, func(t *testing.T) {
+		beaconCfg := clparams.MainnetBeaconConfig
+		beaconCfg.SecondsPerSlot = 1
+		sentinel := &chainTipBatchEnvelopeSentinel{}
+		clock := eth_clock.NewEthereumClock(uint64(time.Now().Unix())-100, common.Hash{}, &beaconCfg)
+		cfg := &Cfg{
+			beaconCfg:  &beaconCfg,
+			ethClock:   clock,
+			forkChoice: &forkchoice.ForkChoiceStore{},
+			rpc:        rpc.NewBeaconRpcP2P(t.Context(), sentinel, &beaconCfg, clock),
 		}
-	}()
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		respCh := make(chan *peers.PeeredObject[[]*cltypes.SignedBeaconBlock], 1024)
+		go func() {
+			for range respCh {
+			}
+		}()
 
-	startFetchingBlocksMissedByGossipAfterSomeTime(ctx, cfg, Args{targetSlot: math.MaxUint64}, respCh, make(chan error, 1))
-	close(respCh)
+		startFetchingBlocksMissedByGossipAfterSomeTime(ctx, cfg, Args{targetSlot: math.MaxUint64}, respCh, make(chan error, 1))
+		close(respCh)
 
-	require.LessOrEqual(t, sentinel.calls, 3, "polls that return no new block must be paced")
+		require.LessOrEqual(t, sentinel.calls, 3, "polls that return no new block must be paced")
+	})
+}
+
+type rangeStartSentinel struct {
+	chainTipBatchEnvelopeSentinel
+	starts []uint64
+}
+
+func (s *rangeStartSentinel) SendRequest(ctx context.Context, req *sentinelproto.RequestData, opts ...grpc.CallOption) (*sentinelproto.ResponseData, error) {
+	r := &cltypes.BeaconBlocksByRangeRequest{}
+	if err := ssz_snappy.DecodeAndReadNoForkDigest(bytes.NewReader(req.Data), r, clparams.Phase0Version); err == nil {
+		s.starts = append(s.starts, r.StartSlot)
+	}
+	return s.chainTipBatchEnvelopeSentinel.SendRequest(ctx, req, opts...)
+}
+
+// A run of skipped slots longer than one request must not make every poll ask for the same empty window.
+func TestStartFetchingBlocksMissedByGossipCrossesSkippedSlots(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		beaconCfg := clparams.MainnetBeaconConfig
+		beaconCfg.SecondsPerSlot = 1
+		sentinel := &rangeStartSentinel{}
+		clock := eth_clock.NewEthereumClock(uint64(time.Now().Unix())-200, common.Hash{}, &beaconCfg)
+		cfg := &Cfg{
+			beaconCfg:  &beaconCfg,
+			ethClock:   clock,
+			forkChoice: &forkchoice.ForkChoiceStore{},
+			rpc:        rpc.NewBeaconRpcP2P(t.Context(), sentinel, &beaconCfg, clock),
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 2700*time.Millisecond)
+		defer cancel()
+		respCh := make(chan *peers.PeeredObject[[]*cltypes.SignedBeaconBlock], 1024)
+		go func() {
+			for range respCh {
+			}
+		}()
+
+		startFetchingBlocksMissedByGossipAfterSomeTime(ctx, cfg, Args{targetSlot: math.MaxUint64}, respCh, make(chan error, 1))
+		close(respCh)
+
+		require.GreaterOrEqual(t, len(sentinel.starts), 2)
+		require.Equal(t, sentinel.starts[0]+maxChainTipRequestCount, sentinel.starts[1], "the next poll must start after the empty window")
+	})
+}
+
+func TestStartFetchingBlocksMissedByGossipResumesAcrossAttempts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		beaconCfg := clparams.MainnetBeaconConfig
+		beaconCfg.SecondsPerSlot = 1
+		sentinel := &rangeStartSentinel{}
+		clock := eth_clock.NewEthereumClock(uint64(time.Now().Unix())-200, common.Hash{}, &beaconCfg)
+		cfg := &Cfg{
+			beaconCfg:  &beaconCfg,
+			ethClock:   clock,
+			forkChoice: &forkchoice.ForkChoiceStore{},
+			rpc:        rpc.NewBeaconRpcP2P(t.Context(), sentinel, &beaconCfg, clock),
+		}
+		respCh := make(chan *peers.PeeredObject[[]*cltypes.SignedBeaconBlock], 1024)
+		attempt := func() {
+			ctx, cancel := context.WithTimeout(t.Context(), 1200*time.Millisecond)
+			defer cancel()
+			startFetchingBlocksMissedByGossipAfterSomeTime(ctx, cfg, Args{targetSlot: math.MaxUint64}, respCh, make(chan error, 1))
+		}
+
+		attempt()
+		last := len(sentinel.starts) - 1
+		require.GreaterOrEqual(t, last, 0)
+		attempt()
+
+		require.Greater(t, len(sentinel.starts), last+1)
+		require.Equal(t, sentinel.starts[last]+maxChainTipRequestCount, sentinel.starts[last+1], "a new attempt must continue past the empty windows")
+	})
+}
+
+func TestStartFetchingBlocksMissedByGossipKeepsAnUnfetchedWindow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		beaconCfg := clparams.MainnetBeaconConfig
+		beaconCfg.SecondsPerSlot = 1
+		clock := eth_clock.NewEthereumClock(uint64(time.Now().Unix())-100, common.Hash{}, &beaconCfg)
+		cfg := &Cfg{
+			beaconCfg:  &beaconCfg,
+			ethClock:   clock,
+			forkChoice: &forkchoice.ForkChoiceStore{},
+			rpc:        rpc.NewBeaconRpcP2P(t.Context(), &failingRequestSentinel{}, &beaconCfg, clock),
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 800*time.Millisecond)
+		defer cancel()
+
+		startFetchingBlocksMissedByGossipAfterSomeTime(ctx, cfg, Args{targetSlot: math.MaxUint64}, make(chan *peers.PeeredObject[[]*cltypes.SignedBeaconBlock], 1), make(chan error, 1))
+
+		require.Zero(t, cfg.chainTipResumeSlot.Load(), "a window that was never fetched must be asked for again")
+	})
 }
 
 func TestStartFetchingBlocksMissedByGossipReturnsAfterCancelWithoutErrorReader(t *testing.T) {
@@ -142,6 +233,8 @@ func TestCatchUpPublishesForkChoiceHeadBeforeChainTipSync(t *testing.T) {
 	noPeers.peers = 0
 	atTip := unpublished
 	atTip.seenSlot = 68
+	atTipPublished := atTip
+	atTipPublished.headUnpublished = false
 	epochsBehind := unpublished
 	epochsBehind.seenSlot, epochsBehind.seenEpoch, epochsBehind.targetEpoch = 3, 0, 1
 	epochsBehindAtTip := epochsBehind
@@ -150,11 +243,12 @@ func TestCatchUpPublishesForkChoiceHeadBeforeChainTipSync(t *testing.T) {
 	epochsBehindAtTipPublished.headUnpublished = false
 
 	tests := []struct {
-		name  string
-		stage string
-		args  Args
-		err   error
-		want  string
+		name              string
+		stage             string
+		args              Args
+		err               error
+		forkChoiceRerunAt time.Time
+		want              string
 	}{
 		{name: "forward sync, head unpublished", stage: ForwardSync, args: unpublished, want: ForkChoice},
 		{name: "forward sync, no peers, head unpublished", stage: ForwardSync, args: noPeers, want: ForkChoice},
@@ -171,20 +265,36 @@ func TestCatchUpPublishesForkChoiceHeadBeforeChainTipSync(t *testing.T) {
 		// ForkChoice may fail to publish; going straight back to ForkChoice would stop fetching blocks.
 		{name: "fork choice, head still unpublished", stage: ForkChoice, args: unpublished, want: ChainTipSync},
 		{name: "fork choice, epochs behind at forward sync tip", stage: ForkChoice, args: epochsBehindAtTip, want: CleanupAndPruning},
+		// CleanupAndPruning reruns ForkChoice for a block that gossip imported during either stage.
+		{name: "fork choice at tip, head unpublished", stage: ForkChoice, args: atTip, want: CleanupAndPruning},
+		{name: "cleanup and pruning at tip, head unpublished", stage: CleanupAndPruning, args: atTip, want: ForkChoice},
+		{name: "cleanup and pruning at tip, head published", stage: CleanupAndPruning, args: atTipPublished, want: SleepForSlot},
+		{name: "cleanup and pruning, no peers, head unpublished", stage: CleanupAndPruning, args: noPeers, want: SleepForSlot},
+		{name: "cleanup and pruning at tip, rerun just happened", stage: CleanupAndPruning, args: atTip, forkChoiceRerunAt: time.Now(), want: SleepForSlot},
 	}
 	stages := ConsensusClStages().Stages
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			require.Equal(t, tt.want, stages[tt.stage].TransitionFunc(&Cfg{}, tt.args, tt.err))
+			cfg := &Cfg{forkChoiceRerunAt: tt.forkChoiceRerunAt}
+			require.Equal(t, tt.want, stages[tt.stage].TransitionFunc(cfg, tt.args, tt.err))
 		})
 	}
+}
+
+// A publish that keeps failing at the tip must not rerun ForkChoice back to back.
+func TestCleanupAndPruningRerunsForkChoiceOncePerInterval(t *testing.T) {
+	atTip := Args{hasDownloaded: true, peers: 1, seenSlot: 68, seenEpoch: 2, targetSlot: 68, targetEpoch: 1, headUnpublished: true}
+	transition := ConsensusClStages().Stages[CleanupAndPruning].TransitionFunc
+	cfg := &Cfg{}
+
+	require.Equal(t, ForkChoice, transition(cfg, atTip, nil))
+	require.Equal(t, SleepForSlot, transition(cfg, atTip, nil))
 }
 
 // The proposer boost expires when a slot starts, so the head can move without a block. The stage args must tick fork
 // choice to the slot they target, even before the fork choice clock ticker reaches it.
 func TestStageArgsTickForkChoiceToTheTargetSlot(t *testing.T) {
 	beaconCfg := clparams.MainnetBeaconConfig
-	beaconCfg.GloasForkEpoch = math.MaxUint64
 	const anchorSlot = 100
 	genesisTime := uint64(time.Now().Unix()) - (anchorSlot+1)*beaconCfg.SecondsPerSlot
 	clock := eth_clock.NewEthereumClock(genesisTime, common.Hash{}, &beaconCfg)
@@ -193,12 +303,7 @@ func TestStageArgsTickForkChoiceToTheTargetSlot(t *testing.T) {
 	require.NoError(t, anchorState.SetSlot(anchorSlot))
 	anchorState.SetLatestBlockHeader(&cltypes.BeaconBlockHeader{Slot: anchorSlot})
 	syncedData := synced_data.NewSyncedDataManager(&beaconCfg, true)
-	graph, err := fork_graph.NewForkGraphDisk(anchorState, syncedData, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{})
-	require.NoError(t, err)
-	store, err := forkchoice.NewForkChoiceStore(clock, anchorState, nil, pool.NewOperationsPool(&beaconCfg), graph,
-		beaconevents.NewEventEmitter(), syncedData, nil, public_keys_registry.NewInMemoryPublicKeysRegistry(),
-		validator_params.NewValidatorParams(), false, nil)
-	require.NoError(t, err)
+	store := newAnchorForkChoiceStore(t, &beaconCfg, anchorState, nil)
 	require.Equal(t, uint64(anchorSlot), store.Slot())
 	cfg := &Cfg{
 		rpc:        rpc.NewBeaconRpcP2P(t.Context(), &statusSentinel{}, &beaconCfg, clock),
@@ -247,7 +352,7 @@ func TestChainTipListenerWakesOnBlockIndicesCommit(t *testing.T) {
 		synctest.Wait()
 
 		start := time.Now()
-		require.NoError(t, processBlock(ctx, cfg, cfg.indiciesDB, block, false, true, false))
+		require.NoError(t, processBlock(ctx, cfg, block, false))
 
 		require.NoError(t, <-done)
 		require.Less(t, time.Since(start), chainTipPresenceInterval)
@@ -267,7 +372,7 @@ func TestChainTipListenerIgnoresCommitsWhileTargetIsNotIndexed(t *testing.T) {
 		synctest.Wait()
 		require.Empty(t, done, "a commit that does not index the target must not end the wait")
 		start := time.Now()
-		require.NoError(t, processBlock(ctx, cfg, cfg.indiciesDB, block, false, true, false))
+		require.NoError(t, processBlock(ctx, cfg, block, false))
 
 		require.NoError(t, <-done)
 		require.Less(t, time.Since(start), chainTipPresenceInterval)
@@ -279,7 +384,7 @@ func TestChainTipListenerReturnsWhenTargetWasIndexedBeforeListening(t *testing.T
 		cfg, block := newChainTipListenerFixture(t)
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
-		require.NoError(t, processBlock(ctx, cfg, cfg.indiciesDB, block, false, true, false))
+		require.NoError(t, processBlock(ctx, cfg, block, false))
 		start := time.Now()
 
 		require.NoError(t, <-listenInBackground(ctx, cfg, block.Block.Slot))

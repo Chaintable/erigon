@@ -23,7 +23,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -438,7 +437,7 @@ func TestStreamHandlerResetsWhenColumnReaderStallsInsideASidecar(t *testing.T) {
 	slotKey := f.stream.conn.RemotePeer().String()
 	f.store.onWrite = func(write int) {
 		if write == 2 {
-			require.Equal(t, int32(1), inFlightRequests(f.handlers, slotKey), "the peer's slot is held while the handler runs")
+			require.Equal(t, 1, f.handlers.rateLimiter.concurrency[slotKey], "the peer's slot is held while the handler runs")
 			f.clock.advance(columnChunkWriteDeadline)
 		}
 	}
@@ -451,20 +450,12 @@ func TestStreamHandlerResetsWhenColumnReaderStallsInsideASidecar(t *testing.T) {
 
 	require.ErrorIs(t, handlerErr, os.ErrDeadlineExceeded)
 	require.True(t, f.stream.reset)
-	require.Zero(t, inFlightRequests(f.handlers, slotKey))
+	require.NotContains(t, f.handlers.rateLimiter.concurrency, slotKey)
 	require.Equal(t, []time.Time{start.Add(10 * time.Second), start.Add(4*time.Second + 10*time.Second)}, f.stream.writeDeadlines)
 	firstChunkEnd := f.stream.bytesAtWriteDeadline[1]
 	columns, _ := decodeColumnChunks(t, f.stream.response.Bytes()[:firstChunkEnd])
 	require.Equal(t, []uint64{0}, columns)
 	require.Greater(t, f.stream.response.Len(), firstChunkEnd, "the second sidecar must be cut off after it started")
-}
-
-func inFlightRequests(c *ConsensusHandlers, peerID string) int32 {
-	counter, ok := c.rateLimiter.concurrency.Load(peerID)
-	if !ok {
-		return 0
-	}
-	return counter.(*atomic.Int32).Load()
 }
 
 func TestDataColumnSidecarsRenewedWriteDeadlineIsCappedAtResponseHardStop(t *testing.T) {

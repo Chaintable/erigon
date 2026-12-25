@@ -18,7 +18,6 @@ package handlers
 
 import (
 	"errors"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -70,7 +69,7 @@ func TestStreamHandlerStopsWhenDeadlineCannotBeSet(t *testing.T) {
 
 	peerID := peer.ID("deadline-failure-peer")
 	c := &ConsensusHandlers{host: h, rateLimiter: newPeerRateLimiter()}
-	fillConcurrency(c, peerID)
+	c.rateLimiter.concurrency[peerID.String()] = maxConcurrentRequestsPerPeer
 	stream := &deadlineFailingStream{
 		conn: &remotePeerConn{peerID: peerID},
 		err:  errors.New("deadline unavailable"),
@@ -87,15 +86,7 @@ func TestStreamHandlerStopsWhenDeadlineCannotBeSet(t *testing.T) {
 	require.True(t, stream.reset)
 	require.True(t, stream.closed)
 	require.Zero(t, stream.written, "the concurrency limiter must not be reached")
-	counter, ok := c.rateLimiter.concurrency.Load(peerID.String())
-	require.True(t, ok)
-	require.Equal(t, int32(maxConcurrentRequestsPerPeer), counter.(*atomic.Int32).Load(), "no slot may be acquired or released")
-}
-
-func fillConcurrency(c *ConsensusHandlers, peerID peer.ID) {
-	counter := &atomic.Int32{}
-	counter.Store(maxConcurrentRequestsPerPeer)
-	c.rateLimiter.concurrency.Store(peerID.String(), counter)
+	require.Equal(t, maxConcurrentRequestsPerPeer, c.rateLimiter.concurrency[peerID.String()], "no slot may be acquired or released")
 }
 
 type deadlineRecordingStream struct {
@@ -115,7 +106,7 @@ func TestStreamHandlerSetsDeadlineBeforeRejectingAdmission(t *testing.T) {
 		reject func(c *ConsensusHandlers)
 	}{
 		{"concurrency limit", func(c *ConsensusHandlers) {
-			fillConcurrency(c, peerID)
+			c.rateLimiter.concurrency[peerID.String()] = maxConcurrentRequestsPerPeer
 		}},
 		{"rate limit", func(c *ConsensusHandlers) {
 			key := peerProtocolKey{peerID: peerID.String(), protocol: communication.PingProtocolV1}

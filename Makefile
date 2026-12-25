@@ -60,7 +60,13 @@ ifeq ($(GOARCH),amd64)
 	CGO_MARCH := -march=$(strip $(if $(filter v1,$(GOAMD64_VERSION)),x86-64,x86-64-$(GOAMD64_VERSION)))
 endif
 
-CGO_CFLAGS += -Wno-unknown-warning-option -Wno-enum-int-mismatch -Wno-strict-prototypes -Wno-unused-but-set-variable -O3 -DNDEBUG $(CGO_MARCH)
+CGO_CFLAGS += -Wno-enum-int-mismatch -Wno-strict-prototypes -Wno-unused-but-set-variable -O3 -DNDEBUG $(CGO_MARCH)
+# Lets clang skip the gcc-only flag above. gcc does not know it and reports it next to any other warning, so leave it
+# out only for gcc; other or unknown compilers keep it. make < 4.4 does not pass a command-line CC to $(shell).
+CGO_CC := $(shell $(if $(filter command line,$(origin CC)),CC='$(CC)') $(GO) env CC 2>/dev/null)
+ifeq (,$(findstring Free Software Foundation,$(if $(CGO_CC),$(shell $(CGO_CC) --version 2>/dev/null))))
+	CGO_CFLAGS += -Wno-unknown-warning-option
+endif
 
 CGO_LDFLAGS := $(shell $(GO) env CGO_LDFLAGS 2> /dev/null)
 CGO_LDFLAGS += -O3 -g
@@ -127,8 +133,8 @@ default: all
 
 ## go-version:                        print and verify go version
 go-version:
-	@if [ $(shell $(GO) version | cut -c 16-17) -lt 26 ]; then \
-		echo "minimum required Golang version is 1.26"; \
+	@if [ $(shell $(GO) version | cut -c 16-17) -lt 27 ]; then \
+		echo "minimum required Golang version is 1.27"; \
 		exit 1 ;\
 	fi
 
@@ -237,7 +243,7 @@ test-filtered:
 			echo "ramdisk: $$_rd"; \
 		fi; \
 	fi; \
-	(set -o pipefail && $(GOTEST) | ./tools/filter-test-output | tee run.log)
+	(set -o pipefail && $(GOTEST) 2>&1 | ./tools/filter-test-output | tee run.log)
 
 test-short: override GO_FLAGS += -short -failfast
 test-short: test-filtered
@@ -308,13 +314,15 @@ $(addprefix eest-spec-,$(EEST_SPEC_RACE_SHARDS)): eest-spec-%: evm.race
 	@EVM_BIN=$(GOBIN)/evm.race bash tools/run-eest-spec-test.sh "$*"
 endif
 
-## check-eest-shards:                  verify stable/devnet EEST fork partitions
+## check-eest-shards:                  verify EEST shard coverage
 .PHONY: check-eest-shards
 check-eest-shards:
-	@bash tools/test-fixtures.sh --download-only test-fixtures.json test-fixtures-cache eest_stable eest_devnet
-	@mkdir -p test-fixtures-cache/eest_stable/fixtures/.meta test-fixtures-cache/eest_devnet/fixtures/.meta
-	@tar -xzf test-fixtures-cache/eest_stable.tar.gz -C test-fixtures-cache/eest_stable fixtures/.meta/index.json
-	@tar -xzf test-fixtures-cache/eest_devnet.tar.gz -C test-fixtures-cache/eest_devnet fixtures/.meta/index.json
+	@set -e; for corpus in eest_stable eest_devnet eest_zkevm; do \
+		bash tools/test-fixtures.sh --download-only test-fixtures.json test-fixtures-cache "$$corpus"; \
+		dir="test-fixtures-cache/$$corpus"; \
+		mkdir -p "$$dir/fixtures/.meta"; \
+		tar -xzf "$$dir.tar.gz" -C "$$dir" fixtures/.meta/index.json; \
+	done
 	@bash tools/check-eest-shard-coverage.sh
 
 ## test-bench:                         check the benchmarks compile and run
@@ -348,6 +356,10 @@ check-large-files:
 ## test-check-large-files:          test the large-file checker itself
 test-check-large-files:
 	@bash .github/workflows/scripts/check-large-files.test.sh
+
+## test-protected-paths:            test the protected-paths workflow script
+test-protected-paths:
+	@bash .github/workflows/scripts/protected-paths.test.sh
 
 ## test-group TEST_GROUP=<name>			run a named CI test group
 test-group: override GOTEST_PACKAGES = $(shell go list ./... | ./tools/test-groups packages $(TEST_GROUP))
@@ -396,7 +408,6 @@ eest-devnet:
 	cd "temp/eest-hive-$(SHORT_COMMIT)/hive" && \
 		sed -i'' -e "s/^ARG baseimage=erigontech\/erigon$$/ARG baseimage=test\/erigon/" clients/erigon/Dockerfile && \
 		sed -i'' -e "s/^ARG tag=main-latest$$/ARG tag=$(SHORT_COMMIT)/" clients/erigon/Dockerfile && \
-		echo "ENV ERIGON_EXEC3_PARALLEL=true" >> clients/erigon/Dockerfile && \
 		sed -i'' -e '/^echo "Running erigon/i\FLAGS="$$FLAGS $(EEST_GLAMSTERDAM_ERIGON_FLAGS)"' clients/erigon/erigon.sh && \
 		grep -qF -- '$(EEST_GLAMSTERDAM_ERIGON_FLAGS)' clients/erigon/erigon.sh
 	cd "temp/eest-hive-$(SHORT_COMMIT)/hive" && go build . 2>&1 | tee buildlogs.log
@@ -498,7 +509,7 @@ kurtosis-cleanup:
 	@echo "-----------------------------------\n"
 	kurtosis enclave rm -f makefile-kurtosis-testnet
 
-## lintci:                            run golangci-lint linters (full run, used in CI; skips fast-only and mod tidy)
+## lintci:                            run golangci-lint linters (full run, used in CI; skips the fast-only pass)
 lintci:
 	@$(GOLANGCI) run --config ./.golangci.yml
 	@$(MAKE) check-generated

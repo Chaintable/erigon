@@ -39,10 +39,12 @@ import (
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
+	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
+	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/jsonstream"
 	"github.com/erigontech/erigon/rpc/rpchelper"
 )
@@ -248,6 +250,27 @@ func TestCapabilities(t *testing.T) {
 		require.Equal(t, testPruneDistance, window(t, result.StateProofs))
 	})
 
+	for _, tc := range []struct {
+		name       string
+		history    prune.BlockAmount
+		commitment prune.Distance
+	}{
+		{"archive_commitment_window", prune.ArchiveMode.History, 5},
+		{"full_shorter_commitment_window", prune.Distance(testPruneDistance), 5},
+		{"unstarted_commitment_window", prune.Distance(chainSize * 3), prune.Distance(chainSize * 2)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			mode := prune.ArchiveMode
+			mode.History, mode.CommitmentHistory = tc.history, tc.commitment
+			api, head := setupAPI(t, mode, true, false)
+			result, err := api.Capabilities(t.Context())
+			require.NoError(t, err)
+			require.Equal(t, tc.history.PruneTo(head), oldest(t, result.StateProofs), "commitment files have not been retired")
+			require.Equal(t, uint64(tc.commitment), window(t, result.StateProofs))
+		})
+	}
+
 	t.Run("minimal_no_commitment", func(t *testing.T) {
 		t.Parallel()
 		api, head := setupAPI(t, testMinimalMode, false, false)
@@ -362,9 +385,9 @@ func TestCapabilities(t *testing.T) {
 		require.NoError(t, err)
 		// blocks constraint (mergeAt=18) is tighter than state (10): both receipts and logs must reflect it
 		require.Equal(t, mergeAt, oldest(t, result.Receipts))
-		require.Nil(t, result.Receipts.DeleteStrategy)
+		require.Equal(t, testPruneDistance, window(t, result.Receipts))
 		require.Equal(t, mergeAt, oldest(t, result.Logs))
-		require.Nil(t, result.Logs.DeleteStrategy)
+		require.Equal(t, testPruneDistance, window(t, result.Logs))
 	})
 
 	// full mode + --prune.include-receipts on a merge chain: pre-merge blocks were never downloaded,
@@ -486,6 +509,38 @@ func TestGasPriceAddsHeadBaseFee(t *testing.T) {
 	require.NotNil(t, head)
 	require.NotNil(t, head.BaseFee)
 	require.False(t, head.BaseFee.IsZero())
+
+	tip, err := eth.MaxPriorityFeePerGas(ctx)
+	require.NoError(t, err)
+	price, err := eth.GasPrice(ctx)
+	require.NoError(t, err)
+	want := new(uint256.Int).Add((*uint256.Int)(tip), head.BaseFee)
+	require.Equal(t, want, (*uint256.Int)(price))
+}
+
+// The base fee must come from the head the tip was sampled at, not from a head header
+// marker that lags the forkchoice head.
+func TestGasPriceBaseFeeFromTipHead(t *testing.T) {
+	if testing.Short() {
+		t.Skip("slow test")
+	}
+	m := createGasPriceTestKV(t, chain.TestChainOsakaConfig, 30)
+	defer m.DB.Close()
+	eth := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	ctx := t.Context()
+
+	rwTx, err := m.DB.BeginRw(ctx)
+	require.NoError(t, err)
+	defer rwTx.Rollback()
+	latest, err := rpchelper.GetLatestBlockNumber(rwTx)
+	require.NoError(t, err)
+	head, err := m.BlockReader.HeaderByNumber(ctx, rwTx, latest)
+	require.NoError(t, err)
+	stale, err := m.BlockReader.HeaderByNumber(ctx, rwTx, latest-10)
+	require.NoError(t, err)
+	require.NotEqual(t, head.BaseFee, stale.BaseFee)
+	require.NoError(t, rawdb.WriteHeadHeaderHash(rwTx, stale.Hash()))
+	require.NoError(t, rwTx.Commit())
 
 	tip, err := eth.MaxPriorityFeePerGas(ctx)
 	require.NoError(t, err)
@@ -681,6 +736,36 @@ func TestBlobBaseFee(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, result)
 	})
+
+	// The head's own excess blob gas is priced with the blob schedule at the head's timestamp, also when BPO1 starts in
+	// the next slot. The head carries three blobs, so the next block's value differs from these expected values:
+	// fake_exponential(1, 80_000_000, fraction) with the Osaka and the BPO1 update fraction.
+	const headTime, excessBlobGas = 1_000_000, 80_000_000
+	for _, c := range []struct {
+		name     string
+		bpo1Time uint64
+		want     uint64
+	}{
+		{"BPO1 starts in the next slot", headTime + 12, 8_669_718},
+		{"BPO1 starts at the head", headTime, 14_547},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			config := *chain.TestChainOsakaConfig
+			config.Bpo1Time = common.NewUint64(c.bpo1Time)
+			config.BlobSchedule = map[string]*params.BlobConfig{"bpo1": {Target: 10, Max: 15, BaseFeeUpdateFraction: 8346193}}
+			excess, blobGasUsed := uint64(excessBlobGas), uint64(3*params.GasPerBlob)
+			m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{
+				Config: &config, Timestamp: headTime, ExcessBlobGas: &excess, BlobGasUsed: &blobGasUsed,
+				Alloc: types.GenesisAlloc{addr: {Balance: big.NewInt(math.MaxInt64)}},
+			}), execmoduletester.WithKey(key))
+			api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+			result, err := api.BlobBaseFee(context.Background())
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.Equal(t, c.want, result.ToInt().Uint64())
+		})
+	}
 }
 
 func createGasPriceTestKV(t testing.TB, config *chain.Config, chainSize int) *execmoduletester.ExecModuleTester {
@@ -726,6 +811,34 @@ func TestFeeHistoryResultJSON(t *testing.T) {
 	got, err := json.Marshal(res)
 	require.NoError(t, err)
 	require.JSONEq(t, `{"oldestBlock":"0x10","reward":[["0x0","0x3b9aca00"]],"baseFeePerGas":["0x1","0x8000000000000000000000000000000000000000000000000000000000000000"],"gasUsedRatio":[0.5]}`, string(got))
+}
+
+// A fee history with no blocks still holds the baseFeePerGas and gasUsedRatio
+// arrays that the spec requires.
+func TestFeeHistoryEmpty(t *testing.T) {
+	t.Parallel()
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{
+		Config: chain.TestChainOsakaConfig,
+	}))
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	result, err := api.FeeHistory(context.Background(), 0, rpc.LatestBlockNumber, nil)
+	require.NoError(t, err)
+	got, err := jsonstream.Marshal(result)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"oldestBlock":"0x0","baseFeePerGas":[],"gasUsedRatio":[]}`, string(got))
+}
+
+func TestFeeHistoryHugeBlockCount(t *testing.T) {
+	t.Parallel()
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{
+		Config: chain.TestChainOsakaConfig,
+	}))
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	for _, count := range []rpc.DecimalOrHex{1, 1 << 63, math.MaxUint64} {
+		result, err := api.FeeHistory(context.Background(), count, rpc.LatestBlockNumber, nil)
+		require.NoError(t, err)
+		require.Len(t, result.GasUsedRatio, 1, "blockCount %d", uint64(count))
+	}
 }
 
 func TestFeeHistoryResultFastJSONMatchesEncodingJSON(t *testing.T) {

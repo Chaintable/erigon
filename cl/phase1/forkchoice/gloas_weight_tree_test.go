@@ -18,6 +18,8 @@ package forkchoice
 
 import (
 	"encoding/binary"
+	"fmt"
+	"math"
 	"math/rand"
 	"sync"
 	"sync/atomic"
@@ -143,6 +145,7 @@ func TestGetHeadPublishesCachedSelection(t *testing.T) {
 	manager := synced_data.NewSyncedDataManager(&clparams.MainnetBeaconConfig, true)
 	manager.OnSelectedHead(common.Hash{0xaa}, 100)
 	store := &ForkChoiceStore{
+		beaconCfg:         &clparams.MainnetBeaconConfig,
 		headHash:          common.Hash{0xbb},
 		headSlot:          99,
 		syncedDataManager: manager,
@@ -263,10 +266,18 @@ type headSnapshotForkGraph struct {
 	onGetBlock func()
 	invalid    map[common.Hash]bool
 	noEnvelope map[common.Hash]bool
+	rejected   map[common.Hash]bool
 }
 
 func (g *headSnapshotForkGraph) IsBlockInvalid(root common.Hash) bool {
 	return g.invalid[root]
+}
+
+func (g *headSnapshotForkGraph) MarkHeaderAsInvalid(root common.Hash) {
+	if g.invalid == nil {
+		g.invalid = make(map[common.Hash]bool)
+	}
+	g.invalid[root] = true
 }
 
 func (g *headSnapshotForkGraph) GetBlock(root common.Hash) (*cltypes.SignedBeaconBlock, bool) {
@@ -277,11 +288,26 @@ func (g *headSnapshotForkGraph) GetBlock(root common.Hash) (*cltypes.SignedBeaco
 }
 
 func (g *headSnapshotForkGraph) HasEnvelope(root common.Hash) bool {
-	return g.blocks[root] != nil && !g.noEnvelope[root]
+	return g.blocks[root] != nil && !g.noEnvelope[root] && !g.IsEnvelopeRejected(root)
 }
 
 func (g *headSnapshotForkGraph) PayloadAccepted(root common.Hash) (bool, bool) {
-	return true, g.blocks[root] != nil
+	return true, g.blocks[root] != nil && !g.IsEnvelopeRejected(root)
+}
+
+func (g *headSnapshotForkGraph) RejectEnvelope(root common.Hash) bool {
+	if g.blocks[root] == nil {
+		return false
+	}
+	if g.rejected == nil {
+		g.rejected = make(map[common.Hash]bool)
+	}
+	g.rejected[root] = true
+	return true
+}
+
+func (g *headSnapshotForkGraph) IsEnvelopeRejected(root common.Hash) bool {
+	return g.rejected[root]
 }
 
 func newHeadSnapshotTestStore() (*ForkChoiceStore, *headSnapshotForkGraph) {
@@ -310,8 +336,50 @@ func newHeadSnapshotTestStore() (*ForkChoiceStore, *headSnapshotForkGraph) {
 	store.finalizedCheckpoint.Store(solid.Checkpoint{})
 	store.proposerBoostRoot.Store(common.Hash{})
 	store.checkpointStates.Store(checkpoint, &checkpointState{beaconConfig: &cfg})
-	store.timeMs.Store(12 * cfg.SecondsPerSlot * 1000)
+	store.setTimeWithSlotStartsRun(12 * cfg.SecondsPerSlot * 1000)
 	return store, graph
+}
+
+// setTimeWithSlotStartsRun stores the time of a test store built without NewForkChoiceStore or ticks, and marks the
+// slot starts up to that time as run.
+func (f *ForkChoiceStore) setTimeWithSlotStartsRun(timeMs uint64) {
+	f.timeMs.Store(timeMs)
+	f.slotStartsRunThrough = f.slotAtTimeMs(timeMs)
+}
+
+func TestGloasWeightTreeUsesAnchorBid(t *testing.T) {
+	for _, status := range []cltypes.PayloadStatus{cltypes.PayloadStatusEmpty, cltypes.PayloadStatusFull} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			store, graph := newHeadSnapshotTestStore()
+			checkpoint := store.justifiedCheckpoint.Load().(solid.Checkpoint)
+			graph.anchorRoot = checkpoint.Root
+			delete(graph.blocks, checkpoint.Root)
+			store.anchorExecutionPayloadBid = &cltypes.ExecutionPayloadBid{BlockHash: common.Hash{1}, ParentBlockHash: common.Hash{2}}
+			childRoot := common.Hash{3}
+			child := cltypes.NewSignedBeaconBlock(store.beaconCfg, clparams.GloasVersion)
+			child.Block.Slot = 12
+			child.Block.ParentRoot = checkpoint.Root
+			child.Block.Body.SignedExecutionPayloadBid.Message.ParentBlockHash = store.anchorExecutionPayloadBid.ParentBlockHash
+			if status == cltypes.PayloadStatusFull {
+				child.Block.Body.SignedExecutionPayloadBid.Message.ParentBlockHash = store.anchorExecutionPayloadBid.BlockHash
+			}
+			graph.blocks[childRoot] = child
+			graph.headers[childRoot] = child.SignedBeaconBlockHeader().Header
+			store.updateChildren(11, checkpoint.Root, childRoot)
+			store.setLatestMessage(0, LatestMessage{Slot: 12, Root: childRoot})
+			cs := &checkpointState{
+				beaconConfig:     store.beaconCfg,
+				validatorSetSize: 1,
+				balances:         []uint64{32},
+				actives:          []byte{1},
+				slasheds:         []byte{0},
+			}
+
+			tree := store.gloasWeightTree.prepare(checkpoint, cs)
+
+			require.Equal(t, uint64(32), tree.GetAttestationScore(ForkChoiceNode{Root: checkpoint.Root, PayloadStatus: status}))
+		})
+	}
 }
 
 func TestGloasHeadUsesOneSlotForPayloadDecisions(t *testing.T) {
@@ -339,7 +407,7 @@ func TestGloasHeadUsesOneSlotForPayloadDecisions(t *testing.T) {
 				if reads == test.advanceAtRead {
 					// OnTick can advance time while the head walk holds f.mu. Both
 					// variants must use the slot captured before that clock update.
-					store.timeMs.Store(13 * store.beaconCfg.SecondsPerSlot * 1000)
+					store.setTimeWithSlotStartsRun(13 * store.beaconCfg.SecondsPerSlot * 1000)
 				}
 			}
 
@@ -707,7 +775,7 @@ func TestPreGloasHeadWithAuxiliaryStateDoesNotDependOnCheckpointStateCache(t *te
 	store.headSet = map[common.Hash]struct{}{boostedRoot: {}, nonBoostedRoot: {}}
 	store.proposerBoostRoot.Store(boostedRoot)
 	store.setLatestMessage(0, LatestMessage{Slot: 2 * store.beaconCfg.SlotsPerEpoch, Root: nonBoostedRoot})
-	store.timeMs.Store(2 * store.beaconCfg.SlotsPerEpoch * store.beaconCfg.SecondsPerSlot * 1000)
+	store.setTimeWithSlotStartsRun(2 * store.beaconCfg.SlotsPerEpoch * store.beaconCfg.SecondsPerSlot * 1000)
 	store.checkpointStates.Delete(checkpoint)
 
 	coldHead, _, err := store.GetHead(auxiliaryState)
@@ -1285,6 +1353,7 @@ func TestApplyWeightDeltaDoesNotUnderflow(t *testing.T) {
 func TestGetHeadNodeReturnsCachedSnapshot(t *testing.T) {
 	headRoot := common.Hash{0x41}
 	store := &ForkChoiceStore{
+		beaconCfg:         &clparams.MainnetBeaconConfig,
 		headHash:          headRoot,
 		headPayloadStatus: cltypes.PayloadStatusFull,
 	}
@@ -1292,4 +1361,15 @@ func TestGetHeadNodeReturnsCachedSnapshot(t *testing.T) {
 	head, _, err := store.GetHeadNode()
 	require.NoError(t, err)
 	require.Equal(t, ForkChoiceNode{Root: headRoot, PayloadStatus: cltypes.PayloadStatusFull}, head)
+}
+
+func TestGloasWeightTreeIgnoresValidatorIndexPastInt(t *testing.T) {
+	tree := &gloasWeightTree{
+		state:   &checkpointState{validatorSetSize: 2, balances: make([]uint64, 2)},
+		applied: make([]gloasVoteContribution, 2),
+	}
+	for _, index := range []uint64{1 << 63, math.MaxUint64} {
+		require.NotPanics(t, func() { tree.update(index) })
+		require.NotPanics(t, func() { tree.removeAppliedContribution(index) })
+	}
 }

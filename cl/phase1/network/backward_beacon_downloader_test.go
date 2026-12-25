@@ -21,12 +21,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -43,6 +45,7 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/rpc"
 	"github.com/erigontech/erigon/cl/sentinel/communication"
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
@@ -104,7 +107,7 @@ func TestNewGloasSuccessorValidatorRejectsMalformedSuccessor(t *testing.T) {
 	anchorRoot, err := anchorState.BlockRoot()
 	require.NoError(t, err)
 
-	validator := NewGloasSuccessorValidator(anchorState, anchorRoot)
+	validator := NewGloasSuccessorValidator(anchorState, anchorRoot, false)
 	require.ErrorContains(t, validator(nil), "missing GLOAS successor")
 
 	wrongParent := makeGloasBlock(11, hash(0xaa), hash(0xbb))
@@ -114,6 +117,108 @@ func TestNewGloasSuccessorValidatorRejectsMalformedSuccessor(t *testing.T) {
 	malformed.Block.ParentRoot = anchorRoot
 	require.ErrorContains(t, validator(malformed), "transition GLOAS successor")
 	require.Equal(t, uint64(10), anchorState.Slot())
+}
+
+func newTestAttesterSlashing() *cltypes.AttesterSlashing {
+	slashing := cltypes.NewAttesterSlashing(clparams.ElectraVersion)
+	slashing.Attestation_1.AttestingIndices.Append(1)
+	slashing.Attestation_2.AttestingIndices.Append(1)
+	return slashing
+}
+
+func TestBackwardBeaconDownloaderInitialCheckpointRejectedSuccessor(t *testing.T) {
+	for _, full := range []bool{false, true} {
+		for _, test := range []struct {
+			name                    string
+			acceptAttesterSlashings bool
+			noInitialCallback       bool
+			wantSourceFailures      bool
+		}{
+			{name: "attester slashings disabled", wantSourceFailures: true},
+			{name: "attester slashings disabled without initial block callback", noInitialCallback: true},
+			{name: "other validation error", acceptAttesterSlashings: true},
+		} {
+			t.Run(fmt.Sprintf("full=%v/%s", full, test.name), func(t *testing.T) {
+				cfg := gloasFromGenesisConfig()
+				target := makeGloasBlock(10, hash(0xaa), common.Hash{0x42})
+				parentBlockHash := hash(0xcc)
+				if full {
+					parentBlockHash = hash(0xaa)
+				}
+				successor := makeGloasBlock(12, hash(0xbb), parentBlockHash)
+				successor.Block.Body.AttesterSlashings.Append(newTestAttesterSlashing())
+				linkBeaconBlocks(t, target, successor)
+				targetRoot, err := target.Block.HashSSZ()
+				require.NoError(t, err)
+				targetEncoded, err := target.EncodeSSZ(nil)
+				require.NoError(t, err)
+				successorEncoded, err := successor.EncodeSSZ(nil)
+				require.NoError(t, err)
+
+				var envelopeRequests atomic.Int32
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch {
+					case r.URL.Path == "/eth/v2/beacon/blocks/10":
+						w.Header().Set("Eth-Consensus-Version", "gloas")
+						_, _ = w.Write(targetEncoded)
+					case r.URL.Path == "/eth/v2/beacon/blocks/12":
+						w.Header().Set("Eth-Consensus-Version", "gloas")
+						_, _ = w.Write(successorEncoded)
+					case strings.HasSuffix(r.URL.Path, common.Hash(targetRoot).Hex()):
+						envelopeRequests.Add(1)
+						http.NotFound(w, r)
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				t.Cleanup(server.Close)
+
+				anchorState := state.New(cfg)
+				anchorState.SetVersion(clparams.GloasVersion)
+				initialBlocks := 0
+				downloader := newInitialGloasAnchorDownloader(t, target, server.URL, 13, func(*cltypes.SignedBeaconBlock) error {
+					initialBlocks++
+					return nil
+				})
+				downloader.validateGloasSuccessor = NewGloasSuccessorValidator(anchorState, targetRoot, test.acceptAttesterSlashings)
+				downloader.httpPreferred.Store(true)
+				if test.noInitialCallback {
+					downloader.onInitialGloasBlock = nil
+				}
+				downloader.SetOnNewBlock(func(*cltypes.SignedBeaconBlock, *cltypes.SignedExecutionPayloadEnvelope) (bool, error) {
+					t.Fatal("the rejected successor must not classify the anchor")
+					return false, nil
+				})
+
+				if !test.wantSourceFailures {
+					err := downloader.RequestMore(t.Context())
+					require.ErrorIs(t, err, errInvalidCanonicalGloasSuccessor)
+					if test.acceptAttesterSlashings {
+						require.ErrorContains(t, err, "transition GLOAS successor")
+						require.NotErrorIs(t, err, forkchoice.ErrAttesterSlashingsDisabled)
+					} else {
+						require.ErrorIs(t, err, forkchoice.ErrAttesterSlashingsDisabled)
+					}
+					require.Zero(t, downloader.gloasSuccessorSourceFailures)
+					require.Zero(t, initialBlocks)
+					return
+				}
+				for attempt := 1; attempt < maxGloasSuccessorFailures; attempt++ {
+					downloader.httpPreferred.Store(true)
+					require.NoError(t, downloader.RequestMore(t.Context()))
+					require.Equal(t, attempt, downloader.gloasSuccessorSourceFailures)
+					require.Zero(t, initialBlocks)
+					require.Equal(t, common.Hash(targetRoot), downloader.expectedRoot)
+				}
+				downloader.httpPreferred.Store(true)
+				require.NoError(t, downloader.RequestMore(t.Context()))
+				require.Equal(t, 1, initialBlocks)
+				require.Equal(t, target.Block.ParentRoot, downloader.expectedRoot)
+				require.Equal(t, target.Block.Slot-1, downloader.Progress())
+				require.Zero(t, envelopeRequests.Load())
+			})
+		}
+	}
 }
 
 func TestValidateBackfilledGloasEnvelopeSignature(t *testing.T) {
@@ -503,7 +608,7 @@ func TestSendBlockRequestDoesNotBanOnEmptyResponse(t *testing.T) {
 	var requestSent atomic.Bool
 	requestSent.Store(true)
 	received := make(chan []*cltypes.SignedBeaconBlock, 1)
-	b.sendBlockRequest(ctx, 100, 10, received, &requestSent)
+	b.sendBlockRequest(ctx, 100, 10, common.Hash{}, received, received, &requestSent)
 
 	select {
 	case pid := <-sentinel.banned:
@@ -660,65 +765,69 @@ func testBackwardEnvelopeHTTPFallback(t *testing.T, single bool) {
 
 	for _, invalidHTTP := range []bool{false, true} {
 		t.Run(fmt.Sprintf("invalid_HTTP_signature=%t", invalidHTTP), func(t *testing.T) {
-			cfg := gloasFromGenesisConfig()
-			cfg.InitializeForkSchedule()
-			anchor, block, envelope := backfilledGloasEnvelopeFixture(t, cfg, 10, clparams.BuilderIndexSelfBuild, 0, backfillProposerKey)
-			blockRoot := envelope.Message.BeaconBlockRoot
-			if invalidHTTP {
-				signBackfilledGloasEnvelope(t, cfg, anchor, envelope, backfillOtherKey)
-			}
-			httpEncoded, err := envelope.EncodeSSZ(nil)
-			require.NoError(t, err)
-			envelope.Message.BuilderIndex++
-			clock := eth_clock.NewEthereumClock(0, common.Hash{}, cfg)
-			digest, err := clock.ComputeForkDigest(0)
-			require.NoError(t, err)
-			var wire bytes.Buffer
-			require.NoError(t, ssz_snappy.EncodeAndWrite(&wire, envelope, digest[:]...))
-			sentinel := &backfillEnvelopeSentinel{
-				invalidResponse: wire.Bytes(),
-				invalidProtocol: communication.ExecutionPayloadEnvelopesByRootProtocolV1,
-			}
-			client := rpc.NewBeaconRpcP2P(t.Context(), sentinel, cfg, clock)
-
-			var httpRequests atomic.Int32
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				httpRequests.Add(1)
-				assert.Equal(t, "/eth/v1/beacon/execution_payload_envelopes/"+blockRoot.Hex(), r.URL.Path)
-				w.Header().Set("Eth-Consensus-Version", "gloas")
-				_, _ = w.Write(httpEncoded)
-			}))
-			t.Cleanup(server.Close)
-
-			downloader := NewBackwardBeaconDownloader(t.Context(), client, nil, nil, nil, cfg)
-			t.Cleanup(downloader.reqInterval.Stop)
-			downloader.SetGloasEnvelopeSignatureValidator(anchor)
-			downloader.SetHTTPFallbackURL(server.URL)
-			child := makeGloasBlock(11, hash(0xbb), envelope.Message.Payload.BlockHash)
-			linkBeaconBlocks(t, block, child)
-			downloader.prevBatchTopBlock = child
-
-			var fetched *cltypes.SignedExecutionPayloadEnvelope
-			if single {
-				fetched, err = downloader.fetchSingleEnvelope(t.Context(), block)
+			synctest.Test(t, func(t *testing.T) {
+				cfg := gloasFromGenesisConfig()
+				cfg.InitializeForkSchedule()
+				anchor, block, envelope := backfilledGloasEnvelopeFixture(t, cfg, 10, clparams.BuilderIndexSelfBuild, 0, backfillProposerKey)
+				blockRoot := envelope.Message.BeaconBlockRoot
 				if invalidHTTP {
-					require.ErrorContains(t, err, "invalid signature")
-				} else {
-					require.NoError(t, err)
+					signBackfilledGloasEnvelope(t, cfg, anchor, envelope, backfillOtherKey)
 				}
-			} else {
-				envelopes, fullRoots := downloader.fetchGloasEnvelopes(t.Context(), []*cltypes.SignedBeaconBlock{block})
-				require.Contains(t, fullRoots, blockRoot)
-				fetched = envelopes[blockRoot]
-			}
-			if invalidHTTP {
-				require.Nil(t, fetched)
-			} else {
-				require.NotNil(t, fetched)
-				require.NoError(t, downloader.validateGloasEnvelope(block, fetched))
-			}
-			require.Equal(t, []string{"invalid-envelope-peer"}, sentinel.banned)
-			require.Equal(t, int32(1), httpRequests.Load())
+				httpEncoded, err := envelope.EncodeSSZ(nil)
+				require.NoError(t, err)
+				envelope.Message.BuilderIndex++
+				clock := eth_clock.NewEthereumClock(0, common.Hash{}, cfg)
+				digest, err := clock.ComputeForkDigest(0)
+				require.NoError(t, err)
+				var wire bytes.Buffer
+				require.NoError(t, ssz_snappy.EncodeAndWrite(&wire, envelope, digest[:]...))
+				sentinel := &backfillEnvelopeSentinel{
+					invalidResponse: wire.Bytes(),
+					invalidProtocol: communication.ExecutionPayloadEnvelopesByRootProtocolV1,
+				}
+				client := rpc.NewBeaconRpcP2P(t.Context(), sentinel, cfg, clock)
+
+				var httpRequests atomic.Int32
+				previousClient := beaconAPIClient
+				beaconAPIClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					httpRequests.Add(1)
+					assert.Equal(t, "/eth/v1/beacon/execution_payload_envelopes/"+blockRoot.Hex(), r.URL.Path)
+					header := http.Header{"Eth-Consensus-Version": []string{"gloas"}}
+					return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(bytes.NewReader(httpEncoded)), Request: r}, nil
+				})}
+				t.Cleanup(func() { beaconAPIClient = previousClient })
+				const serverURL = "http://beacon.invalid"
+
+				downloader := NewBackwardBeaconDownloader(t.Context(), client, nil, nil, nil, cfg)
+				t.Cleanup(downloader.reqInterval.Stop)
+				downloader.SetGloasEnvelopeSignatureValidator(anchor)
+				downloader.SetHTTPFallbackURL(serverURL)
+				child := makeGloasBlock(11, hash(0xbb), envelope.Message.Payload.BlockHash)
+				linkBeaconBlocks(t, block, child)
+				downloader.prevBatchTopBlock = child
+
+				var fetched *cltypes.SignedExecutionPayloadEnvelope
+				if single {
+					fetched, err = downloader.fetchSingleEnvelope(t.Context(), block)
+					if invalidHTTP {
+						require.ErrorContains(t, err, "invalid signature")
+					} else {
+						require.NoError(t, err)
+					}
+				} else {
+					envelopes, fullRoots := downloader.fetchGloasEnvelopes(t.Context(), []*cltypes.SignedBeaconBlock{block})
+					require.Contains(t, fullRoots, blockRoot)
+					fetched = envelopes[blockRoot]
+				}
+				if invalidHTTP {
+					require.Nil(t, fetched)
+				} else {
+					require.NotNil(t, fetched)
+					require.NoError(t, downloader.validateGloasEnvelope(block, fetched))
+				}
+				require.Equal(t, []string{"invalid-envelope-peer"}, sentinel.banned)
+				require.Equal(t, int32(1), httpRequests.Load())
+			})
 		})
 	}
 }
@@ -984,6 +1093,7 @@ func TestBackwardBeaconDownloaderRequestMoreDoesNotFinishWhenRootFallbackCallbac
 	require.Equal(t, common.Hash(targetRoot), downloader.expectedRoot)
 	require.Equal(t, target.Block.Slot, downloader.Progress())
 	require.Equal(t, 1, callbackAttempts)
+	require.Zero(t, downloader.Processed())
 	require.False(t, downloader.httpPreferred.Load())
 	requestsBeforeRetry := httpRequests.Load()
 	retryCtx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
@@ -999,6 +1109,7 @@ func TestBackwardBeaconDownloaderRequestMoreDoesNotFinishWhenRootFallbackCallbac
 	require.True(t, downloader.Finished())
 	require.Equal(t, target.Block.ParentRoot, downloader.expectedRoot)
 	require.Equal(t, target.Block.Slot-1, downloader.Progress())
+	require.Equal(t, uint64(1), downloader.Processed())
 }
 
 func TestBackwardBeaconDownloaderRequestMoreRetainsLookaheadAfterPartialCallbackFailure(t *testing.T) {
@@ -2224,6 +2335,7 @@ func TestBackwardBeaconDownloaderSkipsGloasPayloadProvenEmptyBySuccessor(t *test
 	require.NoError(t, downloader.trySkipToExistingBlock(t.Context()))
 	require.Equal(t, stored.Block.ParentRoot, downloader.expectedRoot)
 	require.Equal(t, stored.Block.Slot-1, downloader.Progress())
+	require.Zero(t, downloader.Processed())
 }
 
 func TestBackwardBeaconDownloaderSkipRetainsDirectGloasSuccessor(t *testing.T) {
@@ -3221,7 +3333,7 @@ func TestEnvelopeHTTPFallbackRejectsConfiguredRequestLimit(t *testing.T) {
 
 	downloader := &BackwardBeaconDownloader{httpFallbackURL: server.URL, beaconCfg: &cfg}
 	_, err = downloader.fetchSingleEnvelope(context.Background(), block)
-	require.ErrorContains(t, err, "builder deposits")
+	require.ErrorContains(t, err, "list too big")
 
 	received := map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{}
 	require.Zero(t, fetchEnvelopesFromBeaconAPI(context.Background(), server.URL, []*cltypes.SignedBeaconBlock{block}, [][32]byte{root}, received, &cfg))
@@ -3287,4 +3399,35 @@ func TestEnvelopeHTTPFallbackRejectsPreGloasVersion(t *testing.T) {
 	)
 	require.Zero(t, fetched)
 	require.Empty(t, received)
+}
+
+func TestBackwardBeaconDownloaderCountsOnlyProcessedBlocks(t *testing.T) {
+	parent := makeDenebBlock(10)
+	parentRoot, err := parent.Block.HashSSZ()
+	require.NoError(t, err)
+	child := makeDenebBlock(11)
+	child.Block.ParentRoot = parentRoot
+	childRoot, err := child.Block.HashSSZ()
+	require.NoError(t, err)
+
+	b := NewBackwardBeaconDownloader(t.Context(), nil, nil, nil, nil, &clparams.MainnetBeaconConfig)
+	b.SetSlotToDownload(11)
+	b.SetExpectedRoot(childRoot)
+	failNext := true
+	b.SetOnNewBlock(func(*cltypes.SignedBeaconBlock, *cltypes.SignedExecutionPayloadEnvelope) (bool, error) {
+		if failNext {
+			failNext = false
+			return false, errors.New("collector failed")
+		}
+		return false, nil
+	})
+
+	responses := []*cltypes.SignedBeaconBlock{parent, child}
+	require.NoError(t, b.processResponses(t.Context(), responses))
+	require.Zero(t, b.Processed(), "a block whose onNewBlock failed is retried, not processed")
+	require.Equal(t, uint64(11), b.Progress())
+
+	require.NoError(t, b.processResponses(t.Context(), responses))
+	require.Equal(t, uint64(2), b.Processed())
+	require.Equal(t, uint64(9), b.Progress())
 }

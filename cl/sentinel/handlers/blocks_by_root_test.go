@@ -43,18 +43,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/snappypool"
-	"github.com/erigontech/erigon/db/kv"
 )
-
-type countingBlockReader struct {
-	*tests.MockBlockReader
-	readBlockByRootCalls int
-}
-
-func (r *countingBlockReader) ReadBlockByRoot(ctx context.Context, tx kv.Tx, blockRoot common.Hash) (*cltypes.SignedBeaconBlock, error) {
-	r.readBlockByRootCalls++
-	return r.MockBlockReader.ReadBlockByRoot(ctx, tx, blockRoot)
-}
 
 func TestBeaconBlocksByRootRequestLimit(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
@@ -233,7 +222,7 @@ func TestBlocksByRangeHandler(t *testing.T) {
 		nil,
 		beaconCfg,
 		ethClock,
-		nil, &mock_services.ForkChoiceStorageMock{}, nil, nil, nil, true,
+		nil, &mock_services.ForkChoiceStorageMock{}, nil, nil, nil, true, nil,
 	)
 	c.Start()
 	var req solid.HashListSSZ = solid.NewHashList(len(expBlocks))
@@ -254,6 +243,7 @@ func TestBlocksByRangeHandler(t *testing.T) {
 
 	_, err = stream.Write(reqData)
 	require.NoError(t, err)
+	require.NoError(t, stream.CloseWrite())
 
 	firstByte := make([]byte, 1)
 	_, err = stream.Read(firstByte)
@@ -370,7 +360,7 @@ func setupBlocksByRootHandler(t *testing.T, denebForkEpoch uint64) *blocksByRoot
 	beaconCfg := *mainnetCfg
 	beaconCfg.DenebForkEpoch = denebForkEpoch
 	c := NewConsensusHandlers(ctx, store, indiciesDB, host, &clparams.NetworkConfig{}, nil, &beaconCfg, getEthClock(t),
-		nil, &mock_services.ForkChoiceStorageMock{}, nil, nil, nil, true)
+		nil, &mock_services.ForkChoiceStorageMock{}, nil, nil, nil, true, nil)
 	c.Start()
 
 	requestRaw := func(payload []byte) []byte {

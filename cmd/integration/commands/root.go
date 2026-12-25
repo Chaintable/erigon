@@ -35,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	kv2 "github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/migrations"
+	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/node/debug"
 	"github.com/erigontech/erigon/node/logging"
 )
@@ -45,17 +46,17 @@ const mdbxWannaRecovery = mdbx.Errno(-30419)
 var rootCmd = &cobra.Command{
 	Use:   "integration",
 	Short: "long and heavy integration tests for Erigon",
-	PersistentPreRun: func(cmd *cobra.Command, args []string) {
+	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
 		if chaindata == "" {
 			chaindata = filepath.Join(datadirCli, "chaindata")
 		}
-	},
-	PersistentPostRun: func(cmd *cobra.Command, args []string) {
-		defer debug.Exit()
+		return utils.CheckCommitmentV3Env()
 	},
 }
 
 func RootCommand() *cobra.Command {
+	cobra.OnFinalize(debug.Exit)
+	rootCmd.SilenceErrors = true
 	utils.CobraFlags(rootCmd, debug.Flags, utils.MetricFlags, logging.Flags)
 	return rootCmd
 }
@@ -101,7 +102,7 @@ func checkExistingDB(opts kv2.MdbxOpts) error {
 	})
 }
 
-func openRawDB(opts kv2.MdbxOpts, applyMigrations bool, logger log.Logger) (kv.RwDB, error) {
+func openRawDB(ctx context.Context, opts kv2.MdbxOpts, applyMigrations bool, logger log.Logger) (kv.RwDB, error) {
 	migrationDBs := map[kv.Label]bool{
 		dbcfg.ChainDB:     true,
 		dbcfg.ConsensusDB: true,
@@ -131,7 +132,10 @@ func openRawDB(opts kv2.MdbxOpts, applyMigrations bool, logger log.Logger) (kv.R
 				return nil, err
 			}
 			logger.Info("Re-Opening DB in exclusive mode to apply DB migrations")
-			rawDBExcl := opts.Accede(false).Exclusive(true).MustOpen()
+			rawDBExcl, err := opts.Accede(false).Exclusive(true).Open(ctx)
+			if err != nil {
+				return nil, err
+			}
 			if err := migrator.Apply(rawDBExcl, migrationsDB, datadirCli, "", logger); err != nil {
 				rawDBExcl.Close()
 				return nil, err
@@ -139,7 +143,17 @@ func openRawDB(opts kv2.MdbxOpts, applyMigrations bool, logger log.Logger) (kv.R
 			rawDBExcl.Close()
 		}
 	}
-	return opts.MustOpen(), nil
+	db, err := opts.Open(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if applyMigrations && opts.GetLabel() == dbcfg.ChainDB {
+		if err := migrations.NewMigrator(dbcfg.ChainDB).StampVersion(db, ""); err != nil {
+			db.Close()
+			return nil, err
+		}
+	}
+	return db, nil
 }
 
 // isDefaultChaindata compares the flags as given: dirs.Chaindata is absolute and never matches a relative --datadir.
@@ -147,26 +161,39 @@ func isDefaultChaindata(chaindata, datadir string) bool {
 	return chaindata == filepath.Join(datadir, "chaindata")
 }
 
-func openDB(ctx context.Context, opts kv2.MdbxOpts, applyMigrations bool, chain string, logger log.Logger) (tdb kv.TemporalRwDB, err error) {
+func openDB(ctx context.Context, opts kv2.MdbxOpts, applyMigrations bool, logger log.Logger) (tdb kv.TemporalRwDB, err error) {
 	dirs := datadir.New(datadirCli)
 	if applyMigrations && isDefaultChaindata(chaindata, datadirCli) {
 		if err := backup.ApplyMigrations(ctx, dirs, logger); err != nil {
 			return nil, err
 		}
 	}
-	rawDB, err := openRawDB(opts, applyMigrations, logger)
+	rawDB, err := openRawDB(ctx, opts, applyMigrations, logger)
 	if err != nil {
 		return nil, err
 	}
+	if _, _, _, err := utils.SetCommitmentV3FromFiles(dirs); err != nil {
+		rawDB.Close()
+		return nil, err
+	}
+	if !clearsCommitmentState {
+		if err := dbstate.CheckChaindataTrie(ctx, rawDB, dirs); err != nil {
+			rawDB.Close()
+			return nil, err
+		}
+	}
 	if err := CheckSaltFilesExist(dirs); err != nil {
+		rawDB.Close()
 		return nil, err
 	}
 	db, err := newTemporalDB(ctx, rawDB, logger)
 	if err != nil {
+		rawDB.Close()
 		return nil, err
 	}
 	blockSnaps, _, err := allSnapshots(ctx, db, logger)
 	if err != nil {
+		db.Close()
 		return nil, err
 	}
 	logSnapshotStats(ctx, db, blockSnaps, logger)

@@ -37,9 +37,15 @@ import (
 type ForkGraph interface {
 	// AddChainSegment processes a new block and returns the post-state.
 	AddChainSegment(signedBlock *cltypes.SignedBeaconBlock, fullValidation bool) (*state.CachingBeaconState, ChainSegmentInsertionResult, error)
+	// BeginChainSegment and CommitChainSegment require the fork-choice write lock;
+	// ChainSegment.Transition between them needs no lock.
+	// The caller must supply blockRoot as signedBlock.Block's hash tree root.
+	BeginChainSegment(signedBlock *cltypes.SignedBeaconBlock, blockRoot common.Hash, fullValidation bool) (*ChainSegment, ChainSegmentInsertionResult, error)
+	CommitChainSegment(segment *ChainSegment) (*state.CachingBeaconState, ChainSegmentInsertionResult, error)
 	SetNextEpochState(parentRoot common.Hash, state *state.CachingBeaconState)
 	GetHeader(blockRoot common.Hash) (*cltypes.BeaconBlockHeader, bool)
 	GetBlock(blockRoot common.Hash) (*cltypes.SignedBeaconBlock, bool)
+	RangeRetainedBlocks(visit func(common.Hash, *cltypes.BeaconBlock))
 	HasBlockChildAtOrAfter(blockRoot common.Hash, slot uint64) bool
 	HasBlockEquivocation(slot, proposerIndex uint64, exceptRoot common.Hash) bool
 	// CurrentStateLocked is valid only while the caller holds the fork-choice lock.
@@ -77,4 +83,6 @@ type ForkGraph interface {
 	DumpEnvelopeOnDisk(blockRoot common.Hash, envelope *cltypes.SignedExecutionPayloadEnvelope) error
 	ReadEnvelopeFromDisk(blockRoot common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error)
 	HasEnvelope(blockRoot common.Hash) bool
+	RejectEnvelope(blockRoot common.Hash) bool
+	IsEnvelopeRejected(blockRoot common.Hash) bool
 }

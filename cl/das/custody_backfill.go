@@ -298,17 +298,23 @@ func (d *peerdas) sideBranchBlocks(ctx context.Context, slot uint64) []*backfill
 	return blocks
 }
 
-// sideBranchBlock returns the entry for the block with the given root if fork choice accepted it
-// and newBackfillColumnBlock accepts it, or nil. Fork choice holds a block before it checks the
-// signature, but has its header only once the block is accepted. The signature does not come from
-// the stored header, as a block is stored before fork choice validates it.
+// sideBranchBlock returns the entry for the block with the given root if fork choice holds it and
+// newBackfillColumnBlock accepts it, or nil. The block comes from fork choice, but its signature
+// from the stored header: fork choice may hold a block whose signature was not yet checked, and
+// the stored header is written once the block is accepted.
 func (d *peerdas) sideBranchBlock(tx kv.Tx, root common.Hash) (*backfillColumnBlock, error) {
-	if _, ok := d.forkChoice.GetHeader(root); !ok {
-		return nil, nil
-	}
 	block, ok := d.forkChoice.GetBlock(root)
 	if !ok {
 		return nil, nil
 	}
-	return newBackfillColumnBlock(tx, block.Block.Slot, root, block)
+	entry, err := newBackfillColumnBlock(tx, block.Block.Slot, root, block)
+	if err != nil || entry == nil {
+		return nil, err
+	}
+	header, _, err := beacon_indicies.ReadSignedHeaderByBlockRoot(tx, root)
+	if err != nil || header == nil {
+		return nil, err
+	}
+	entry.signature = header.Signature
+	return entry, nil
 }

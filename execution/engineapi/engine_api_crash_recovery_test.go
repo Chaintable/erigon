@@ -45,8 +45,6 @@ import (
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/rawdb/rawtemporaldb"
 	"github.com/erigontech/erigon/execution/abi/bind"
-	"github.com/erigontech/erigon/execution/commitment"
-	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
 	enginetypes "github.com/erigontech/erigon/execution/engineapi/engine_types"
 	"github.com/erigontech/erigon/execution/engineapi/engineapitester"
 	"github.com/erigontech/erigon/execution/execmodule"
@@ -55,6 +53,7 @@ import (
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/state/contracts"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/internal/commitmenttest"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
 
@@ -70,7 +69,7 @@ type crashRecoveryRequest struct {
 	ControlAddress string
 	Point          execmodule.StateTransitionPoint
 	Deadline       time.Time
-	Canonical      []*engineapitester.MockClPayload
+	Canonical      []*engineapitester.MockClPayload // Empty when catch-up is the node's first forkchoice.
 	Replacement    []*engineapitester.MockClPayload
 	CatchupCycle   int // One-based catch-up cycle; zero selects tip-mode crash windows.
 	Downloaded     []crashRecoveryBlock
@@ -186,6 +185,10 @@ func TestEngineApiCrashRecovery(t *testing.T) {
 				{"commit_complete", execmodule.StateTransitionCommitComplete, true},
 			} {
 				t.Run(window.name, func(t *testing.T) {
+					if dir := os.Getenv("ERIGON_EXECUTION_TESTS_TMPDIR"); dir != "" && runtime.GOOS == "windows" {
+						t.Setenv("TMP", dir)
+						t.Setenv("TEMP", dir)
+					}
 					request := crashRecoveryRequest{
 						Genesis:     genesis,
 						CoinbaseKey: crypto.FromECDSA(key),
@@ -315,13 +318,21 @@ func readCrashRecoveryCheckpoint(t *testing.T, db kv.TemporalRoDB) crashRecovery
 	tx, err := db.BeginTemporalRo(t.Context())
 	require.NoError(t, err)
 	defer tx.Rollback()
-	lastBlock, _, err := rawdbv3.TxNums.Last(tx)
-	require.NoError(t, err)
-	require.Less(t, lastBlock, uint64(stateChurnReorgDepthBudget), "the fixture must stay below the changeset pruning range")
-	require.Empty(t, tx.Debug().DomainFiles(), "crash recovery is checked without snapshot files")
+	for domain := range kv.DomainLen {
+		require.Empty(t, tx.Debug().DomainFiles(domain), "crash recovery is checked without %s files", domain)
+	}
 	pruneMode, err := prune.Get(tx)
 	require.NoError(t, err)
 	require.Equal(t, prune.ArchiveMode, pruneMode, "background pruning must preserve the oracle's data")
+	checkpoint := readCrashRecoveryTx(t, tx)
+	require.Less(t, uint64(len(checkpoint.Canonical)-1), uint64(stateChurnReorgDepthBudget), "the fixture must stay below the changeset pruning range")
+	return checkpoint
+}
+
+func readCrashRecoveryTx(t *testing.T, tx kv.TemporalTx) crashRecoveryState {
+	t.Helper()
+	lastBlock, _, err := rawdbv3.TxNums.Last(tx)
+	require.NoError(t, err)
 	state := crashRecoveryState{
 		HeadBlock:      rawdb.ReadHeadBlockHash(tx),
 		HeadHeader:     rawdb.ReadHeadHeaderHash(tx),
@@ -351,9 +362,9 @@ func readCrashRecoveryCheckpoint(t *testing.T, db kv.TemporalRoDB) crashRecovery
 		state.StageProgress[stage], err = stages.GetStageProgress(tx, stage)
 		require.NoError(t, err)
 	}
-	encoded, _, err := tx.GetLatest(kv.CommitmentDomain, commitmentdb.KeyCommitmentState, kv.GetLatestOptions{})
+	encoded, _, err := tx.GetLatest(kv.CommitmentDomain, commitmenttest.StateKey(), kv.GetLatestOptions{})
 	require.NoError(t, err)
-	root, blockNum, txNum, err := commitment.HexTrieExtractStateRoot(encoded)
+	txNum, blockNum, root, err := commitmenttest.DecodeState(encoded)
 	require.NoError(t, err)
 	state.StateRoot, state.CommitmentBlock, state.CommitmentTx = common.BytesToHash(root), blockNum, txNum
 	require.LessOrEqual(t, blockNum, lastBlock, "commitment must have a canonical block")
@@ -524,26 +535,28 @@ func runUnwindCrashChild(t *testing.T) {
 		}()
 		return response
 	}
-	t.Log("importing the canonical chain")
-	insertCrashRecoveryPayloads(ctx, t, eat, request.Canonical)
-	canonicalPublished := transitions.hold(t, execmodule.StateTransitionOverlayPublished, 1)
-	canonicalCleared := transitions.hold(t, execmodule.StateTransitionOverlayCleared, 1)
-	canonicalResponse := startForkchoice(request.Canonical[len(request.Canonical)-1].ExecutionPayload.BlockHash)
-	// Force the early response to arrive while persistence is still blocked.
-	// Only this FCU's clear event allows the replacement barrier to be armed.
-	t.Log("waiting for the canonical FCU's early response")
-	select {
-	case err := <-canonicalResponse:
-		require.NoError(t, err, "canonical FCU before overlay publication")
-	case <-ctx.Done():
-		t.Fatalf("canonical FCU did not respond before commit: %v", ctx.Err())
+	if len(request.Canonical) > 0 {
+		t.Log("importing the canonical chain")
+		insertCrashRecoveryPayloads(ctx, t, eat, request.Canonical)
+		canonicalPublished := transitions.hold(t, execmodule.StateTransitionOverlayPublished, 1)
+		canonicalCleared := transitions.hold(t, execmodule.StateTransitionOverlayCleared, 1)
+		canonicalResponse := startForkchoice(request.Canonical[len(request.Canonical)-1].ExecutionPayload.BlockHash)
+		// Force the early response to arrive while persistence is still blocked.
+		// Only this FCU's clear event allows the replacement barrier to be armed.
+		t.Log("waiting for the canonical FCU's early response")
+		select {
+		case err := <-canonicalResponse:
+			require.NoError(t, err, "canonical FCU before overlay publication")
+		case <-ctx.Done():
+			t.Fatalf("canonical FCU did not respond before commit: %v", ctx.Err())
+		}
+		t.Log("waiting for canonical overlay publication")
+		require.NoError(t, waitCrashRecoveryTransition(ctx, canonicalPublished, nil, true), "canonical FCU after its early response")
+		canonicalPublished.release()
+		t.Log("waiting for canonical overlay teardown")
+		require.NoError(t, waitCrashRecoveryTransition(ctx, canonicalCleared, nil, true), "canonical FCU after overlay publication")
+		canonicalCleared.release()
 	}
-	t.Log("waiting for canonical overlay publication")
-	require.NoError(t, waitCrashRecoveryTransition(ctx, canonicalPublished, nil, true), "canonical FCU after its early response")
-	canonicalPublished.release()
-	t.Log("waiting for canonical overlay teardown")
-	require.NoError(t, waitCrashRecoveryTransition(ctx, canonicalCleared, nil, true), "canonical FCU after overlay publication")
-	canonicalCleared.release()
 
 	t.Log("importing the replacement chain")
 	var boundary *stateTransitionHold
@@ -582,14 +595,19 @@ func runUnwindCrashChild(t *testing.T) {
 	// A prevalidated tip FCU may return VALID before its commit. Bulk import
 	// clears that validation, so a catch-up response before the barrier is a failure.
 	require.NoError(t, waitCrashRecoveryTransition(ctx, boundary, response, request.CatchupCycle == 0), "replacement FCU, catch-up cycle %d", request.CatchupCycle)
+	waitForCrashKill(t, ctx, request.ControlAddress, request.Deadline, int(boundary.point))
+}
+
+func waitForCrashKill(t *testing.T, ctx context.Context, address string, deadline time.Time, point int) {
+	t.Helper()
 	var dialer net.Dialer
-	conn, err := dialer.DialContext(ctx, "tcp", request.ControlAddress)
+	conn, err := dialer.DialContext(ctx, "tcp", address)
 	require.NoError(t, err)
 	defer conn.Close()
-	require.NoError(t, conn.SetWriteDeadline(request.Deadline))
-	require.NoError(t, json.NewEncoder(conn).Encode(boundary.point))
+	require.NoError(t, conn.SetWriteDeadline(deadline))
+	require.NoError(t, json.NewEncoder(conn).Encode(point))
 	<-ctx.Done()
-	t.Fatalf("parent did not kill the child at transition %d: %v", boundary.point, ctx.Err())
+	t.Fatalf("parent did not kill the child at transition %d: %v", point, ctx.Err())
 }
 
 func crashRecoveryAttemptDeadline(now, testDeadline time.Time) time.Time {
@@ -648,16 +666,24 @@ func (request crashRecoveryRequest) validateMode() error {
 func killAtUnwindBoundary(t *testing.T, request crashRecoveryRequest) {
 	t.Helper()
 	require.NoError(t, request.validateMode())
-	require.NotEmpty(t, request.Canonical)
-	canonicalHead := request.Canonical[len(request.Canonical)-1].ExecutionPayload.BlockNumber
 	if request.CatchupCycle > 0 {
 		require.Empty(t, request.Replacement, "catch-up imports use only the downloaded blocks")
 		require.NotEmpty(t, request.Downloaded)
 	} else {
+		require.NotEmpty(t, request.Canonical)
 		require.NotEmpty(t, request.Replacement)
+		canonicalHead := request.Canonical[len(request.Canonical)-1].ExecutionPayload.BlockNumber
 		replacementHead := request.Replacement[len(request.Replacement)-1].ExecutionPayload.BlockNumber
 		require.LessOrEqual(t, replacementHead, canonicalHead, "the replacement FCU must stay in tip mode, without catch-up commits")
 	}
+	killAtCrashBoundary(t, "TestEngineApiCrashRecovery", unwindCrashChild, int(request.Point), func(address string, deadline time.Time) any {
+		request.ControlAddress, request.Deadline = address, deadline
+		return request
+	})
+}
+
+func killAtCrashBoundary(t *testing.T, testName, childEnv string, point int, request func(string, time.Time) any) {
+	t.Helper()
 	testDeadline, _ := t.Deadline()
 	deadline := crashRecoveryAttemptDeadline(time.Now(), testDeadline)
 	ctx, cancel := context.WithDeadline(t.Context(), deadline)
@@ -669,15 +695,13 @@ func killAtUnwindBoundary(t *testing.T, request crashRecoveryRequest) {
 	defer listener.Close()
 	stopClosing := context.AfterFunc(ctx, func() { _ = listener.Close() })
 	defer stopClosing()
-	request.ControlAddress = listener.Addr().String()
-	request.Deadline = deadline
-	input, err := json.Marshal(request)
+	input, err := json.Marshal(request(listener.Addr().String(), deadline))
 	require.NoError(t, err)
 	executable, err := os.Executable()
 	require.NoError(t, err)
 	// The parent owns timeout and boundary kills; CommandContext would race them.
-	cmd := exec.Command(executable, "-test.run=^TestEngineApiCrashRecovery$", "-test.v", "-test.timeout="+(time.Until(deadline)+time.Minute).String()) //nolint:noctx
-	cmd.Env = append(os.Environ(), unwindCrashChild+"=1")
+	cmd := exec.Command(executable, "-test.run=^"+testName+"$", "-test.v", "-test.timeout="+(time.Until(deadline)+time.Minute).String()) //nolint:noctx
+	cmd.Env = append(os.Environ(), childEnv+"=1")
 	cmd.Stdin = bytes.NewReader(input)
 	var output bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &output, &output
@@ -700,9 +724,9 @@ func killAtUnwindBoundary(t *testing.T, request crashRecoveryRequest) {
 	require.NoError(t, err, "child exited or timed out before the crash boundary")
 	defer conn.Close()
 	require.NoError(t, conn.SetReadDeadline(deadline))
-	var reached execmodule.StateTransitionPoint
+	var reached int
 	require.NoError(t, json.NewDecoder(conn).Decode(&reached))
-	require.Equal(t, request.Point, reached)
+	require.Equal(t, point, reached)
 	require.NoError(t, ctx.Err(), "only a boundary-triggered kill counts as a crash test")
 	require.NoError(t, cmd.Process.Kill(), "child must remain alive at the reported boundary")
 	<-done

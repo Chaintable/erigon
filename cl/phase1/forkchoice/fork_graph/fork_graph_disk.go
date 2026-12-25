@@ -58,17 +58,23 @@ type validatedChildren struct {
 
 var ErrStateNotFound = errors.New("state not found")
 
-var nextEpochStateOutcomes = metrics.GetOrCreateCounterVec("caplin_next_epoch_state_outcomes_total", []string{"outcome"})
+var (
+	nextEpochStateOutcomes          = metrics.GetOrCreateCounterVec("caplin_next_epoch_state_outcomes_total", []string{"outcome"})
+	replaySyncedHeadFallbackCounter = metrics.GetOrCreateCounter("caplin_forkchoice_replay_synced_head_total")
+)
 
 type ChainSegmentInsertionResult uint
 
 const (
-	Success        ChainSegmentInsertionResult = 0
-	InvalidBlock   ChainSegmentInsertionResult = 1
-	MissingSegment ChainSegmentInsertionResult = 2
-	BelowAnchor    ChainSegmentInsertionResult = 3
-	LogisticError  ChainSegmentInsertionResult = 4
-	PreValidated   ChainSegmentInsertionResult = 5
+	Success                        ChainSegmentInsertionResult = 0
+	InvalidBlock                   ChainSegmentInsertionResult = 1
+	MissingSegment                 ChainSegmentInsertionResult = 2
+	BelowAnchor                    ChainSegmentInsertionResult = 3
+	LogisticError                  ChainSegmentInsertionResult = 4
+	PreValidated                   ChainSegmentInsertionResult = 5
+	Started                        ChainSegmentInsertionResult = 6
+	ReplayRequired                 ChainSegmentInsertionResult = 7
+	PrecomputedEpochStateAvailable ChainSegmentInsertionResult = 8
 )
 
 func (r ChainSegmentInsertionResult) String() string {
@@ -85,6 +91,12 @@ func (r ChainSegmentInsertionResult) String() string {
 		return "error occurred"
 	case PreValidated:
 		return "already validated"
+	case Started:
+		return "segment started"
+	case ReplayRequired:
+		return "parent state needs a replay"
+	case PrecomputedEpochStateAvailable:
+		return "precomputed epoch state available"
 	default:
 		return fmt.Sprintf("%d <unknown>", r)
 	}
@@ -124,6 +136,7 @@ type forkGraphDisk struct {
 
 	currentState          *state.CachingBeaconState
 	currentStateBlockRoot common.Hash // block root of the last processed block (avoids BlockRoot() zeroed-StateRoot issue)
+	replayedStates        replayStateCache
 	nextEpochParentRoot   common.Hash
 	nextEpochState        *state.CachingBeaconState
 	highestTransitionSlot uint64
@@ -162,10 +175,12 @@ type forkGraphDisk struct {
 	lightClientFinalized     common.Hash
 	lightClientFinalizedSlot uint64
 
-	// in-memory cache of block roots that have envelopes on disk [Optimization for Gloas:EIP7732]
-	envelopeExists   sync.Map // common.Hash -> struct{}
-	envelopeMissing  sync.Map // common.Hash -> struct{}
-	invalidEnvelopes sync.Map // common.Hash -> struct{}
+	// Envelope state is tracked in memory by beacon block root.
+	// Corrupt files in invalidEnvelopes can be replaced; rejectedEnvelopes blocks redelivery until pruning.
+	envelopeExists    sync.Map // common.Hash -> struct{}
+	envelopeMissing   sync.Map // common.Hash -> struct{}
+	invalidEnvelopes  sync.Map // common.Hash -> struct{}
+	rejectedEnvelopes sync.Map // common.Hash -> struct{}
 
 	// stateDumpLock guards the reusable state buffer and the key of the last state dump
 	stateDumpLock  sync.Mutex
@@ -293,204 +308,6 @@ func (f *forkGraphDisk) isBlockRootTheCurrentState(blockRoot common.Hash) bool {
 	return blockRoot == f.currentStateBlockRoot
 }
 
-// Add a new node and edge to the graph
-func (f *forkGraphDisk) AddChainSegment(signedBlock *cltypes.SignedBeaconBlock, fullValidation bool) (*state.CachingBeaconState, ChainSegmentInsertionResult, error) {
-	f.addPruneMu.Lock()
-	defer f.addPruneMu.Unlock()
-
-	block := signedBlock.Block
-	blockRoot, err := block.HashSSZ()
-	if err != nil {
-		return nil, LogisticError, err
-	}
-
-	if _, ok := f.GetHeader(common.Hash(blockRoot)); ok {
-		return nil, PreValidated, nil
-	}
-	// Blocks below anchors are invalid.
-	if block.Slot <= f.anchorSlot {
-		log.Debug("block below anchor slot", "slot", block.Slot, "hash", common.Hash(blockRoot))
-		f.badBlocks.Store(common.Hash(blockRoot), block.Slot)
-		return nil, BelowAnchor, nil
-	}
-	if isBelowPrunedBoundary(block.Slot, f.lowestAvailableBlock.Load()) {
-		f.badBlocks.Store(common.Hash(blockRoot), block.Slot)
-		return nil, BelowAnchor, nil
-	}
-
-	isBlockRootTheCurrentState := f.isBlockRootTheCurrentState(blockRoot)
-	var newState *state.CachingBeaconState
-	if isBlockRootTheCurrentState {
-		newState = f.currentState
-	} else if current := f.CurrentStateLocked(block.ParentRoot); current != nil {
-		newState = current
-	} else {
-		newState, err = f.replayState(block.ParentRoot, true)
-		if err != nil {
-			return nil, LogisticError, fmt.Errorf("AddChainSegment: %w, parentRoot: %x", err, block.ParentRoot)
-		}
-	}
-
-	if newState == nil {
-		var currentStateRoot common.Hash
-		var currentStateSlot uint64
-		if f.currentState != nil {
-			currentStateRoot, _ = f.currentState.BlockRoot()
-			currentStateSlot = f.currentState.Slot()
-		}
-		log.Debug(
-			"AddChainSegment: missing segment",
-			"slot", block.Slot,
-			"blockRoot", common.Hash(blockRoot),
-			"parentRoot", block.ParentRoot,
-			"currentStateRoot", currentStateRoot,
-			"currentStateSlot", currentStateSlot,
-			"lowestAvail", f.lowestAvailableBlock.Load(),
-			"isCurrentState", isBlockRootTheCurrentState,
-		)
-		return nil, MissingSegment, nil
-	}
-	// The finalized block may be unavailable; the update is then built without finality, as create_light_client_update
-	// allows.
-	finalizedBlock, _ := f.GetBlock(newState.FinalizedCheckpoint().Root)
-	parentBlock, hasParentBlock := f.GetBlock(block.ParentRoot)
-
-	// The update is built from the parent state, which the transition consumes, and kept only once the block is
-	// imported: its transition has verified the block's sync aggregate.
-	var lcUpdate *cltypes.LightClientUpdate
-	if block.Version() >= clparams.AltairVersion && hasParentBlock && fullValidation && f.rcfg.Beacon && !isBlockRootTheCurrentState {
-		nextSyncCommitteeBranch, err := newState.NextSyncCommitteeBranch()
-		if err != nil {
-			return nil, LogisticError, err
-		}
-		finalityBranch, err := newState.FinalityRootBranch()
-		if err != nil {
-			return nil, LogisticError, err
-		}
-		lcUpdate, err = lightclient_utils.CreateLightClientUpdate(f.beaconCfg, signedBlock, finalizedBlock, parentBlock, newState.Slot(),
-			newState.NextSyncCommittee(), newState.FinalizedCheckpoint(), convertHashSliceToHashList(nextSyncCommitteeBranch), convertHashSliceToHashList(finalityBranch))
-		if err != nil {
-			log.Debug("Could not create light client update", "err", err)
-		}
-	}
-
-	// Store the block early so that blocks_by_root can serve it while the state
-	// transition runs. Without this, peers asking for a block that's mid-processing
-	// get an empty response and penalize us (Lighthouse: -20 per NullBlocksByRoot).
-	f.blocks.Store(common.Hash(blockRoot), signedBlock)
-
-	if !isBlockRootTheCurrentState {
-		f.highestTransitionSlot = max(f.highestTransitionSlot, block.Slot)
-		blockRewardsCollector := &eth2.BlockRewardsCollector{}
-		precomputedState := f.takeNextEpochStateLocked(block, newState.Slot(), fullValidation)
-		var precomputedErr error
-		if precomputedState != nil {
-			precomputedErr = transition.TransitionStateFromPrecomputedEpochState(precomputedState, signedBlock, blockRewardsCollector, fullValidation)
-			if precomputedErr == nil {
-				newState = precomputedState
-				recordNextEpochStateOutcome("hit", block.Slot)
-			} else {
-				blockRewardsCollector = &eth2.BlockRewardsCollector{}
-			}
-		}
-		if precomputedState == nil || precomputedErr != nil {
-			if invalidBlockErr := transition.TransitionState(newState, signedBlock, blockRewardsCollector, fullValidation); invalidBlockErr != nil {
-				if precomputedErr != nil {
-					recordNextEpochStateOutcome("invalid", block.Slot)
-				}
-				// Add block to list of invalid blocks
-				log.Warn("Invalid beacon block", "slot", block.Slot, "blockRoot", common.Bytes2Hex(blockRoot[:]), "reason", invalidBlockErr)
-				f.blocks.Delete(common.Hash(blockRoot)) // remove early-stored block
-				f.badBlocks.Store(common.Hash(blockRoot), block.Slot)
-				f.currentState = nil
-				f.currentStateBlockRoot = common.Hash{}
-				return nil, InvalidBlock, invalidBlockErr
-			}
-			if precomputedErr != nil {
-				nextEpochStateOutcomes.WithLabelValues("diverged").Inc()
-				log.Warn("Precomputed epoch state diverged", "slot", block.Slot, "blockRoot", common.Bytes2Hex(blockRoot[:]), "reason", precomputedErr)
-			}
-		}
-		f.blockRewards.Store(common.Hash(blockRoot), blockRewardsCollector)
-	}
-
-	f.currentState = newState
-	f.currentStateBlockRoot = common.Hash(blockRoot)
-
-	// Verify currentState.BlockRoot() matches the actual block root.
-	if computedRoot, cerr := newState.BlockRoot(); cerr == nil && computedRoot != common.Hash(blockRoot) {
-		// Detailed diagnostics: compare state header fields with block fields.
-		hdr := newState.LatestBlockHeader()
-		stateHashSSZ, _ := newState.HashSSZ()
-		log.Warn(
-			"AddChainSegment: BlockRoot MISMATCH after TransitionState",
-			"slot", block.Slot,
-			"expectedBlockRoot", common.Hash(blockRoot),
-			"computedBlockRoot", computedRoot,
-			"parentRoot", block.ParentRoot,
-			"blockStateRoot", block.StateRoot,
-			"stateHashSSZ", stateHashSSZ,
-			"fullValidation", fullValidation,
-			"hdrSlot", hdr.Slot,
-			"hdrProposer", hdr.ProposerIndex,
-			"hdrParentRoot", hdr.ParentRoot,
-			"hdrBodyRoot", hdr.BodyRoot,
-			"hdrRoot", hdr.Root,
-		)
-	}
-
-	// update diff storages.
-	if f.rcfg.Beacon || f.rcfg.Validator || f.rcfg.Lighthouse {
-		if block.Version() != clparams.Phase0Version {
-			epoch := state.Epoch(newState)
-			f.currentIndicies.add(epoch, newState.RawCurrentEpochParticipation())
-			f.previousIndicies.add(epoch, newState.RawPreviousEpochParticipation())
-		}
-
-		period := f.beaconCfg.SyncCommitteePeriod(newState.Slot())
-		f.syncCommittees.Store(period, syncCommittees{
-			currentSyncCommittee: newState.CurrentSyncCommittee().Copy(),
-			nextSyncCommittee:    newState.NextSyncCommittee().Copy(),
-		})
-
-		if block.Version() >= clparams.AltairVersion {
-			lightclientBootstrap, err := lightclient_utils.CreateLightClientBootstrap(newState, signedBlock)
-			if err != nil {
-				return nil, LogisticError, err
-			}
-			f.lightclientBootstraps.Store(common.Hash(blockRoot), lightclientBootstrap)
-		}
-	}
-
-	// f.blocks.Store already done above (early store for RPC serving)
-	bodyRoot, err := signedBlock.Block.Body.HashSSZ()
-	if err != nil {
-		return nil, LogisticError, err
-	}
-
-	header := &cltypes.BeaconBlockHeader{
-		Slot:          block.Slot,
-		ProposerIndex: block.ProposerIndex,
-		ParentRoot:    block.ParentRoot,
-		Root:          block.StateRoot,
-		BodyRoot:      bodyRoot,
-	}
-	currentJustified := newState.CurrentJustifiedCheckpoint()
-	finalized := newState.FinalizedCheckpoint()
-
-	if lcUpdate != nil {
-		f.recordLightClientUpdateLocked(common.Hash(blockRoot), lcUpdate)
-	}
-	f.lifecycleMu.Lock()
-	f.headers.Store(common.Hash(blockRoot), header)
-	f.addValidatedChild(block.ParentRoot, common.Hash(blockRoot), block.Slot)
-	f.currentJustifiedCheckpoints.Store(common.Hash(blockRoot), currentJustified)
-	f.finalizedCheckpoints.Store(common.Hash(blockRoot), finalized)
-	f.lifecycleMu.Unlock()
-
-	return newState, Success, nil
-}
-
 func isBelowPrunedBoundary(slot, lowestAvailable uint64) bool {
 	return lowestAvailable > 0 && slot < lowestAvailable-1
 }
@@ -526,6 +343,17 @@ func (f *forkGraphDisk) GetBlock(blockRoot common.Hash) (*cltypes.SignedBeaconBl
 		return nil, false
 	}
 	return block, true
+}
+
+func (f *forkGraphDisk) RangeRetainedBlocks(visit func(common.Hash, *cltypes.BeaconBlock)) {
+	lowest := f.lowestAvailableBlock.Load()
+	f.blocks.Range(func(key, value any) bool {
+		block := value.(*cltypes.SignedBeaconBlock).Block
+		if !isBelowPrunedBoundary(block.Slot, lowest) {
+			visit(key.(common.Hash), block)
+		}
+		return true
+	})
 }
 
 func (f *forkGraphDisk) HasBlockChildAtOrAfter(blockRoot common.Hash, slot uint64) bool {
@@ -603,10 +431,25 @@ func (f *forkGraphDisk) CurrentStateLocked(blockRoot common.Hash) *state.Caching
 }
 
 func (f *forkGraphDisk) ReplayState(blockRoot common.Hash) (*state.CachingBeaconState, error) {
-	return f.replayState(blockRoot, false)
+	replayed, _, err := f.ReplayStateWithOwnership(blockRoot)
+	return replayed, err
 }
 
-func (f *forkGraphDisk) useCachedStateIfPossible(blockRoot common.Hash, in *state.CachingBeaconState) (out *state.CachingBeaconState, ok bool, err error) {
+func (f *forkGraphDisk) ReplayStateWithOwnership(blockRoot common.Hash) (*state.CachingBeaconState, bool, error) {
+	if _, ok := f.GetHeader(blockRoot); !ok {
+		return nil, false, nil
+	}
+	if state, ok, err := f.useHeadStateIfPossible(blockRoot, nil); ok || err != nil {
+		if ok {
+			replaySyncedHeadFallbackCounter.Inc()
+		}
+		return state, ok, err
+	}
+	replayed, err := f.replayState(blockRoot, false)
+	return replayed, false, err
+}
+
+func (f *forkGraphDisk) useHeadStateIfPossible(blockRoot common.Hash, in *state.CachingBeaconState) (out *state.CachingBeaconState, ok bool, err error) {
 	if f.syncedData == nil {
 		return
 	}
@@ -632,9 +475,16 @@ func (f *forkGraphDisk) useCachedStateIfPossible(blockRoot common.Hash, in *stat
 		if errors.Is(err, synced_data.ErrNotSynced) {
 			err = nil
 		}
-		if ok || err != nil {
-			return
-		}
+	}
+	return
+}
+
+func (f *forkGraphDisk) useCachedStateIfPossible(blockRoot common.Hash, in *state.CachingBeaconState) (out *state.CachingBeaconState, ok bool, err error) {
+	if out, ok, err = f.useHeadStateIfPossible(blockRoot, in); ok || err != nil {
+		return
+	}
+	if f.syncedData == nil {
+		return
 	}
 
 	// check if the state is in the cache
@@ -673,6 +523,22 @@ func (f *forkGraphDisk) replayState(blockRoot common.Hash, addChainSegment bool)
 			return state, err
 		}
 	} else {
+		var cached *state.CachingBeaconState
+		f.lifecycleMu.RLock()
+		if f.retainedBlock(blockRoot) {
+			cached, _ = f.replayedStates.get(blockRoot)
+		}
+		f.lifecycleMu.RUnlock()
+		if cached != nil {
+			if cachedCopy, copyErr := cached.Copy(); copyErr == nil {
+				f.lifecycleMu.RLock()
+				retained := f.retainedBlock(blockRoot)
+				f.lifecycleMu.RUnlock()
+				if retained {
+					return cachedCopy, nil
+				}
+			}
+		}
 		if _, ok := f.GetHeader(blockRoot); !ok {
 			return nil, nil
 		}
@@ -728,12 +594,28 @@ func (f *forkGraphDisk) replayState(blockRoot common.Hash, addChainSegment bool)
 
 	// Traverse the blocks from top to bottom.
 	for _, b := range slices.Backward(blocksInTheWay) {
-		if err := transition.TransitionState(copyReferencedState, b, nil, false); err != nil {
+		var transitionErr error
+		if addChainSegment {
+			transitionErr = transition.TransitionState(copyReferencedState, b, nil, false)
+		} else {
+			transitionErr = transition.TransitionStateForReplay(copyReferencedState, b, nil)
+		}
+		if transitionErr != nil {
 			if addChainSegment {
 				f.currentState = nil
 				f.currentStateBlockRoot = common.Hash{}
 			}
-			return nil, err
+			return nil, transitionErr
+		}
+	}
+	if !addChainSegment {
+		cacheCopy, copyErr := copyReferencedState.Copy()
+		if copyErr == nil {
+			f.lifecycleMu.RLock()
+			if f.retainedBlock(blockRoot) {
+				f.replayedStates.add(blockRoot, cacheCopy)
+			}
+			f.lifecycleMu.RUnlock()
 		}
 	}
 	return copyReferencedState, nil
@@ -874,6 +756,7 @@ func (f *forkGraphDisk) Prune(pruneSlot uint64) (err error) {
 		f.previousIndicies.deleteKeys(previousIndexKeys)
 	}
 	f.addPruneMu.Unlock()
+	f.replayedStates.clear()
 	if f.pruneBoundaryHook != nil {
 		f.pruneBoundaryHook()
 	}
@@ -904,6 +787,7 @@ func (f *forkGraphDisk) Prune(pruneSlot uint64) (err error) {
 			f.envelopeExists.Delete(root)
 			f.envelopeMissing.Delete(root)
 			f.invalidEnvelopes.Delete(root)
+			f.rejectedEnvelopes.Delete(root)
 			f.unavailablePayloads.Delete(root)
 			f.acceptedPayloads.Delete(root)
 			f.badBlocks.Delete(root)

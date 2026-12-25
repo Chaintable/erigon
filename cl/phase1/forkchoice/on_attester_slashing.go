@@ -31,7 +31,40 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 )
 
+var ErrAttesterSlashingsDisabled = errors.New("attester slashings are disabled by EIP-8560")
+
+var ErrAttesterSlashingEmptyIntersection = errors.New("attester slashing has an empty attesting indices intersection")
+
+// AcceptAttesterSlashings turns off EIP-8560 enforcement. It must be called before the store is used.
+func (f *ForkChoiceStore) AcceptAttesterSlashings() {
+	f.acceptAttesterSlashings = true
+}
+
+// RejectsAttesterSlashings reports whether EIP-8560 is enforced at slot. A block passes its own slot, a slashing
+// outside a block passes the store slot.
+func (f *ForkChoiceStore) RejectsAttesterSlashings(slot uint64) bool {
+	return !f.acceptAttesterSlashings && f.beaconCfg.AttesterSlashingsDisabled(slot)
+}
+
+func HasAttesterSlashings(block *cltypes.BeaconBlock) bool {
+	return block.Body.AttesterSlashings != nil && block.Body.AttesterSlashings.Len() > 0
+}
+
 func (f *ForkChoiceStore) OnAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing, test bool) error {
+	err := f.onAttesterSlashing(attesterSlashing, test, false)
+	// The pool API publishes a known slashing, so it must not get ErrIgnore if the store entered Gloas during the call.
+	if errors.Is(err, ErrIgnore) && f.RejectsAttesterSlashings(f.Slot()) {
+		return ErrAttesterSlashingsDisabled
+	}
+	return err
+}
+
+// OnBlockAttesterSlashing processes a slashing of an imported block, whatever the store slot is.
+func (f *ForkChoiceStore) OnBlockAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing) error {
+	return f.onAttesterSlashing(attesterSlashing, false, true)
+}
+
+func (f *ForkChoiceStore) onAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing, test, fromBlock bool) error {
 	if attesterSlashing == nil ||
 		attesterSlashing.Attestation_1 == nil ||
 		attesterSlashing.Attestation_2 == nil ||
@@ -39,7 +72,19 @@ func (f *ForkChoiceStore) OnAttesterSlashing(attesterSlashing *cltypes.AttesterS
 		attesterSlashing.Attestation_2.AttestingIndices == nil {
 		return errors.New("invalid attester slashing")
 	}
+	intersection, err := attesterSlashingIntersection(attesterSlashing)
+	if err != nil {
+		return err
+	}
 	if f.operationsPool.AttesterSlashingsPool.Has(pool.ComputeKeyForAttesterSlashing(attesterSlashing)) {
+		return ErrIgnore
+	}
+	// This IGNORE needs no signature check, so a peer can trigger it with any number of slashings: check it under the
+	// read lock. The write-locked path below checks it again.
+	f.mu.RLock()
+	allSeen := f.allAttesterSlashingIndicesSeen(intersection)
+	f.mu.RUnlock()
+	if allSeen {
 		return ErrIgnore
 	}
 	f.mu.Lock()
@@ -51,23 +96,22 @@ func (f *ForkChoiceStore) OnAttesterSlashing(attesterSlashing *cltypes.AttesterS
 		if err != nil {
 			log.Debug("[OnAttesterSlashing] failed to load the justified state", "err", err)
 		}
-		return f.onProcessAttesterSlashing(attesterSlashing, s, test)
+		return f.onProcessAttesterSlashing(attesterSlashing, s, test, fromBlock)
 	}
 
 	return f.syncedDataManager.ViewHeadState(func(s *state.CachingBeaconState) error {
-		return f.onProcessAttesterSlashing(attesterSlashing, s, test)
+		return f.onProcessAttesterSlashing(attesterSlashing, s, test, fromBlock)
 	})
 }
 
-func (f *ForkChoiceStore) onProcessAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing, s *state.CachingBeaconState, test bool) error {
+func (f *ForkChoiceStore) onProcessAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing, s *state.CachingBeaconState, test, fromBlock bool) error {
 	// Check if this attestation is even slashable.
 	attestation1 := attesterSlashing.Attestation_1
 	attestation2 := attesterSlashing.Attestation_2
-	if attestation1.AttestingIndices.Length() > attestation1.AttestingIndices.Cap() ||
-		attestation2.AttestingIndices.Length() > attestation2.AttestingIndices.Cap() {
-		return errors.New("attesting indices exceed limit")
+	intersection, err := attesterSlashingIntersection(attesterSlashing)
+	if err != nil {
+		return err
 	}
-	intersection := intersectAttestingIndices(attestation1.AttestingIndices, attestation2.AttestingIndices)
 	if f.allAttesterSlashingIndicesSeen(intersection) {
 		return ErrIgnore
 	}
@@ -130,6 +174,10 @@ func (f *ForkChoiceStore) onProcessAttesterSlashing(attesterSlashing *cltypes.At
 		}
 	}
 
+	// The store can enter Gloas after the caller checked its slot.
+	if !fromBlock && f.RejectsAttesterSlashings(f.Slot()) {
+		return ErrAttesterSlashingsDisabled
+	}
 	var anySlashed bool
 	for _, index := range intersection {
 		f.setUnequivocating(index)
@@ -149,6 +197,18 @@ func (f *ForkChoiceStore) onProcessAttesterSlashing(attesterSlashing *cltypes.At
 	f.operationsPool.AttesterSlashingsPool.Insert(pool.ComputeKeyForAttesterSlashing(attesterSlashing), attesterSlashing)
 	f.queueEmit(func() { f.emitters.Operation().SendAttesterSlashing(attesterSlashing) })
 	return nil
+}
+
+func attesterSlashingIntersection(attesterSlashing *cltypes.AttesterSlashing) ([]uint64, error) {
+	indices1, indices2 := attesterSlashing.Attestation_1.AttestingIndices, attesterSlashing.Attestation_2.AttestingIndices
+	if indices1.Length() > indices1.Cap() || indices2.Length() > indices2.Cap() {
+		return nil, errors.New("attesting indices exceed limit")
+	}
+	intersection := intersectAttestingIndices(indices1, indices2)
+	if len(intersection) == 0 {
+		return nil, ErrAttesterSlashingEmptyIntersection
+	}
+	return intersection, nil
 }
 
 func intersectAttestingIndices(left, right solid.IterableSSZ[uint64]) []uint64 {

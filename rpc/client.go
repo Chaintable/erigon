@@ -122,6 +122,9 @@ func (c *Client) newClientConn(conn ServerCodec) *clientConn {
 }
 
 func (cc *clientConn) close(err error, inflightReq *requestOp) {
+	// The connection is gone, so there is no point in finishing calls that are
+	// still being served on it. Cancel them before waiting for them to return.
+	cc.handler.cancelRoot()
 	cc.handler.close(err, inflightReq)
 	cc.codec.Close()
 }
@@ -146,6 +149,7 @@ func (op *requestOp) wait(ctx context.Context, c *Client) ([]*jsonrpcMessage, er
 		if !c.isHTTP {
 			select {
 			case c.reqTimeout <- op:
+			case <-op.resp: // closed when the connection is torn down, which can wait for this call
 			case <-c.closing:
 			}
 		}
@@ -215,7 +219,7 @@ func DialOptions(ctx context.Context, rawurl string, logger log.Logger, options 
 	default:
 		return nil, fmt.Errorf("no known transport for URL scheme %q", u.Scheme)
 	}
-	return newClient(ctx, cfg, reconnect, logger)
+	return newClient(ctx, reconnect, logger)
 }
 
 // ClientFromContext retrieves the client from the context, if any. This can be used to perform
@@ -225,17 +229,17 @@ func ClientFromContext(ctx context.Context) (*Client, bool) {
 	return client, ok
 }
 
-func newClient(initctx context.Context, cfg *clientConfig, connect reconnectFunc, logger log.Logger) (*Client, error) {
+func newClient(initctx context.Context, connect reconnectFunc, logger log.Logger) (*Client, error) {
 	conn, err := connect(initctx)
 	if err != nil {
 		return nil, err
 	}
-	c := initClient(conn, cfg, logger)
+	c := initClient(conn, logger)
 	c.reconnectFunc = connect
 	return c, nil
 }
 
-func initClient(conn ServerCodec, cfg *clientConfig, logger log.Logger) *Client {
+func initClient(conn ServerCodec, logger log.Logger) *Client {
 	_, isHTTP := conn.(*httpConn)
 	c := &Client{
 		isHTTP:      isHTTP,
@@ -637,7 +641,7 @@ func (c *Client) dispatch(codec ServerCodec) {
 			}
 
 		case err := <-c.readErr:
-			conn.handler.logger.Trace("RPC connection read error", "err", err)
+			conn.handler.log().Trace("RPC connection read error", "err", err)
 			// A read error is fatal for the connection, and all pending requests must be cancelled,
 			// including any that might still be considered in-flight. Once the resp channel is closed
 			// here, a later reconnect must not re-register this op (sending on a closed channel would

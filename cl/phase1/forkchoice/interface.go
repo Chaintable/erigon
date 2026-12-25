@@ -39,6 +39,7 @@ type ForkChoiceStorageReader interface {
 	Ancestor(root common.Hash, slot uint64) ForkChoiceNode
 	AttestationData(headRoot common.Hash, slot uint64) (solid.AttestationData, bool)
 	AnchorSlot() uint64
+	RejectsAttesterSlashings(slot uint64) bool
 	AnchorRoot() common.Hash
 	AnchorExecutionPayloadBuilderIndex() (uint64, bool)
 	Engine() execution_client.ExecutionEngine
@@ -52,7 +53,7 @@ type ForkChoiceStorageReader interface {
 	GetHeadNode() (ForkChoiceNode, uint64, error)
 	TryGetHeadNode() (ForkChoiceNode, bool)
 	HeadStateHasTargetShuffling(headState *state.CachingBeaconState, headRoot common.Hash, target solid.Checkpoint) bool
-	TargetBeaconCommittee(target solid.Checkpoint, slot, committeeIndex uint64, claimBuild func() bool) ([]uint64, uint64, error)
+	TargetBeaconCommittee(target solid.Checkpoint, slot, committeeIndex uint64, claimBuild func() bool) ([]uint32, uint64, error)
 	HighestSeen() uint64
 	HasImportedDescendantAfter(root common.Hash, slot uint64) bool
 	BlockProcessing() bool
@@ -62,7 +63,7 @@ type ForkChoiceStorageReader interface {
 	JustifiedSlot() uint64
 	ProposerBoostRoot() common.Hash
 	GetStateAtBlockRoot(blockRoot common.Hash) (*state.CachingBeaconState, error)
-	GetOwnedStateAtBlockRoot(blockRoot common.Hash) (*state.CachingBeaconState, error)
+	GetOwnedStateAtBlockRoot(blockRoot common.Hash, reuse *state.CachingBeaconState) (*state.CachingBeaconState, error)
 	// State-view callbacks must not call fork choice, mutate the state or keep it after returning.
 	ViewStateAtBlockRoot(blockRoot common.Hash, fn func(*state.CachingBeaconState) error) error
 	ViewCurrentStateAtBlockRoot(blockRoot common.Hash, fn func(*state.CachingBeaconState) error) error
@@ -87,9 +88,13 @@ type ForkChoiceStorageReader interface {
 	// [New in Gloas:EIP7732] GetBlock returns the full block for a given block root.
 	GetBlock(blockRoot common.Hash) (*cltypes.SignedBeaconBlock, bool)
 	HasBlockChildAtOrAfter(blockRoot common.Hash, slot uint64) bool
+	IsHeadLate(root common.Hash) bool
 	HasBlockEquivocation(slot, proposerIndex uint64, exceptRoot common.Hash) bool
-	// [New in Gloas:EIP7732] HasEnvelope checks if a signed execution payload envelope exists.
+	// [New in Gloas:EIP7732] HasEnvelope reports whether an envelope is cached for a retained root
+	// and is neither corrupt nor rejected. It does not read disk or imply EL validation.
 	HasEnvelope(blockRoot common.Hash) bool
+	IsEnvelopeRejected(blockRoot common.Hash) bool
+	IsBlockInvalid(blockRoot common.Hash) bool
 	// [New in Gloas:EIP7732] HasPendingExecutionPayloadEnvelope reports an envelope that is
 	// waiting for its block or its data columns.
 	HasPendingExecutionPayloadEnvelope(blockRoot common.Hash) bool
@@ -136,23 +141,33 @@ type ForkChoiceStorageReader interface {
 
 	ValidateOnAttestation(attestation *solid.Attestation) error
 	IsRootOptimistic(root common.Hash) bool
+	IsNodeOptimistic(node ForkChoiceNode) bool
+	SelectedHeadOptimism(root common.Hash) (optimistic, ok bool)
 	IsHeadOptimistic() bool
 	GetPeerDas() das.PeerDas
-	// [New in Gloas:EIP7732] GetRecentExecutionPayloadStatus returns the validation status of a recently
-	// validated execution payload by its execution block hash. Used for parent payload validation in gossip.
-	// Note: This is an LRU cache lookup; older payloads may not be found.
+	// GetRecentExecutionPayloadStatus looks up an execution hash in the bounded status cache.
+	// A hit can carry an optimistic or invalidated status. A miss can mean the entry was
+	// evicted even though fork choice still tracks the payload's ancestry.
 	GetRecentExecutionPayloadStatus(executionBlockHash common.Hash) (execution_client.PayloadStatus, bool)
-	// [New in Gloas:EIP7732] GetExecutionPayloadGasLimit returns the gas_limit of a recently validated
-	// execution payload by its execution block hash. Used by the bid service to perform the
-	// is_gas_limit_target_compatible IGNORE check (consensus-specs PR #5236).
+	// GetExecutionPayloadGasLimit looks up a cached gas limit by execution hash. Used by
+	// block production; bid gossip uses GetGossipExecutionPayloadGasLimit.
 	GetExecutionPayloadGasLimit(executionBlockHash common.Hash) (uint64, bool)
+	// GetGossipExecutionPayloadGasLimit returns the gas limit of a pre-Gloas payload imported with its
+	// block, or of a Gloas payload recorded by RecordGossipExecutionPayload after envelope gossip validation.
+	GetGossipExecutionPayloadGasLimit(executionBlockHash common.Hash) (uint64, bool)
 }
 
 type ForkChoiceStorageWriter interface {
+	RecordGossipExecutionPayload(executionBlockHash common.Hash, gasLimit uint64)
 	BeginPayloadImport(uint64) func()
 	BeginPendingPayloadEnvelope(common.Hash) func()
 	OnAttestation(attestation *solid.Attestation, fromBlock, insert bool) error
 	OnAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing, test bool) error
+	OnBlockAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing) error
+	// OnBlock and OnBlockWithEquivocationCheck can return nil for old blocks they ignore.
+	// Confirm initial acceptance through GetHeader before writing indices: an unvalidated
+	// state root can overwrite another block's mapping. GetBlock can expose blocks before
+	// validation finishes, so it does not prove acceptance.
 	OnBlock(
 		ctx context.Context,
 		block *cltypes.SignedBeaconBlock,
@@ -186,18 +201,17 @@ type ForkChoiceStorageWriter interface {
 	RecordExecutionPayloadArrival(blockRoot common.Hash, slot uint64, receivedAt time.Time)
 	// checkBlobData: run the data availability check; pass false only while holding every bid blob with KZG proofs verified here or received from this node's EL.
 	ValidateExecutionPayloadEnvelopeForConsensus(ctx context.Context, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, checkBlobData bool) error
-	// [New in Gloas:EIP7732] ApplyLocalSelfBuildEnvelope processes a locally-produced
-	// self-build envelope, skipping BLS signature verification. EL validation still runs.
-	// MUST only be called from the local block production path.
+	// ApplyLocalSelfBuildEnvelope skips BLS verification for envelopes produced by this
+	// node and calls NewPayload when an EL is configured. Received envelopes, including
+	// self-builds, go through OnExecutionPayload.
 	ApplyLocalSelfBuildEnvelope(ctx context.Context, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope) error
 	// [New in Gloas:EIP7732] OnGossipPayloadAttestationMessage processes a PTC attestation message from gossip.
 	// ErrPayloadAttestationNotCurrentSlot means the message is valid gossip whose vote is not counted.
 	// Otherwise it returns ErrIgnore for IGNORE conditions and other errors for REJECT conditions.
 	OnGossipPayloadAttestationMessage(ctx context.Context, msg *cltypes.PayloadAttestationMessage, verifySignature PayloadAttestationSignatureVerifier) error
-	// [New in Gloas:EIP7732] StoreAnchorEnvelope persists an envelope to disk and updates
-	// eth2Roots without running state transition. Used during checkpoint sync where the
-	// finalized state already incorporates the envelope's effects but subsequent blocks
-	// need the envelope on disk to resolve their parent execution payload.
+	// StoreAnchorEnvelope makes the anchor payload available to child blocks. The caller
+	// checks the signature and commitments against the trusted checkpoint state before
+	// storing the envelope and handles EL validation separately.
 	StoreAnchorEnvelope(blockRoot common.Hash, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope) error
 	AddPreverifiedBlobSidecar(blobSidecar *cltypes.BlobSidecar) error
 	OnTick(timeMs uint64)

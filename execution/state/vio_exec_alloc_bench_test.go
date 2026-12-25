@@ -101,7 +101,6 @@ func BenchmarkVersionedExecReads(b *testing.B) {
 
 	reader := NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{}))
 	ibs := NewWithVersionMap(reader, mvhm)
-	ibs.SetNoMaterialize(true)
 	defer ibs.Close()
 
 	b.ReportAllocs()
@@ -109,7 +108,6 @@ func BenchmarkVersionedExecReads(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		ibs.Reset()
 		ibs.SetVersionMap(mvhm)
-		ibs.SetNoMaterialize(true)
 		ibs.SetTxContext(1, 100)
 		a := addrs[i%nAddrs]
 		bal, _ := ibs.GetBalance(a)
@@ -126,7 +124,7 @@ func BenchmarkVersionedExecReads(b *testing.B) {
 // BenchmarkWarmExtCodeHash drives the Empty()+GetCodeHash opcode pattern. NOTE:
 // it does NOT reproduce the warm-extcodehash benchmarkoor cell's refresh path —
 // with only field cells and an empty reader, readAccount returns nil and Empty()
-// short-circuits on the absent path (getVersionedAccount returns before
+// short-circuits on the absent path (getAccount returns before
 // the per-field account refresh). Making it hit refresh needs a populated reader, not
 // just versionMap cells; the real warm-refresh + SelfDestruct-probe cost of the
 // 20x outlier must be measured on the benchmarkoor cell (per the perf skill),
@@ -148,14 +146,12 @@ func BenchmarkWarmExtCodeHash(b *testing.B) {
 
 	reader := NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{}))
 	ibs := NewWithVersionMap(reader, mvhm)
-	ibs.SetNoMaterialize(true)
 
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		ibs.Reset()
 		ibs.SetVersionMap(mvhm)
-		ibs.SetNoMaterialize(true)
 		ibs.SetTxContext(1, 100)
 		a := addrs[i%nAddrs]
 		empty, _ := ibs.Empty(a)

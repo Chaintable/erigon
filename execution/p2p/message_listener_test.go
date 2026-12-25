@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/holiman/uint256"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
@@ -165,6 +166,7 @@ func TestMessageListenerRegisterBlockBodiesObserver(t *testing.T) {
 	t.Parallel()
 
 	peerId := PeerIdFromUint64(1)
+	header := newMockBlockHeaders(1)[0]
 	test := newMessageListenerTest(t)
 	test.mockSentryStreams()
 	test.run(func(ctx context.Context, t *testing.T) {
@@ -172,7 +174,7 @@ func TestMessageListenerRegisterBlockBodiesObserver(t *testing.T) {
 		observer := func(message *DecodedInboundMessage[BlockBodiesEnvelope]) {
 			require.Equal(t, peerId, message.PeerId)
 			require.Equal(t, uint64(23), message.Decoded.RequestId)
-			bodies, err := decodeBlockBodiesResponse(message.Decoded.EncodedBodies, 1)
+			bodies, err := decodeBlockBodiesResponse(message.Decoded.EncodedBodies, []*types.Header{header})
 			require.NoError(t, err)
 			require.Len(t, bodies, 1)
 			done.Store(true)
@@ -191,6 +193,32 @@ func TestMessageListenerRegisterBlockBodiesObserver(t *testing.T) {
 
 		require.Eventually(t, done.Load, time.Second, 5*time.Millisecond)
 	})
+}
+
+func TestMessageListenerPenalizesMalformedListEnvelope(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		id   sentryproto.MessageId
+		data []byte
+	}{
+		{"truncated BAL length", sentryproto.MessageId_BLOCK_ACCESS_LISTS_71, []byte{rlp.LongListCode + 1}},
+		{"truncated block bodies length", sentryproto.MessageId_BLOCK_BODIES_66, []byte{rlp.LongListCode + 1}},
+		{"payload extends past envelope", sentryproto.MessageId_BLOCK_ACCESS_LISTS_71, []byte{0xc2, 1, 0xc1, 0x80}},
+		{"extra field after payload", sentryproto.MessageId_BLOCK_ACCESS_LISTS_71, []byte{0xc3, 1, 0xc0, 0x80}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			test := newMessageListenerTest(t)
+			defer test.ctxCancel()
+			peerId := PeerIdFromUint64(1)
+			mockExpectPenalizePeer(t, test.sentryClient, peerId)
+			err := test.messageListener.notifyListResponse(t.Context(), &sentryproto.InboundMessage{
+				Id:     tc.id,
+				PeerId: peerId.H512(),
+				Data:   tc.data,
+			})
+			require.True(t, rlp.IsInvalidRLPError(err))
+		})
+	}
 }
 
 func TestMessageListenerShouldPenalizePeerWhenErrInvalidRlp(t *testing.T) {
@@ -413,15 +441,18 @@ func newMockBlockHeaders(numHeaders int) []*types.Header {
 			parentHash = parentHeader.Hash()
 		}
 
-		headers[i] = &types.Header{
-			Number:     *uint256.NewInt(uint64(i) + 1),
-			ParentHash: parentHash,
-		}
+		headers[i] = newMockHeaderForBody(uint64(i)+1, &types.Body{})
+		headers[i].ParentHash = parentHash
 
 		parentHeader = headers[i]
 	}
 
 	return headers
+}
+
+func newMockHeaderForBody(number uint64, body *types.Body) *types.Header {
+	header := &types.Header{Number: *uint256.NewInt(number)}
+	return types.NewBlock(header, body.Transactions, body.Uncles, nil, body.Withdrawals, nil).HeaderNoCopy()
 }
 
 func blockHeadersPacket66Bytes(t *testing.T, requestId uint64, headers []*types.Header) []byte {
@@ -478,7 +509,7 @@ func mockExpectPenalizePeer(t *testing.T, sentryClient *direct.MockSentryClient,
 	sentryClient.EXPECT().
 		PenalizePeer(gomock.Any(), gomock.Any(), gomock.Any()).
 		DoAndReturn(func(_ context.Context, req *sentryproto.PenalizePeerRequest, _ ...grpc.CallOption) (*emptypb.Empty, error) {
-			require.Equal(t, peerId, PeerIdFromH512(req.PeerId))
+			assert.Equal(t, peerId, PeerIdFromH512(req.PeerId))
 			return &emptypb.Empty{}, nil
 		}).
 		Times(1)

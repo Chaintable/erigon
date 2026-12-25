@@ -92,6 +92,7 @@ func (api *TraceAPIImpl) DebankBlockRaw(ctx context.Context, blockNrOrHash rpc.B
 
 	writer := dtracer.NewBlockStorageDiff()
 	ibs := state.New(stateReader)
+	defer ibs.Close()
 	gasUsed := &protocol.GasUsed{}
 	gp := protocol.NewGasPool(header.GasLimit, chainConfig.GetMaxBlobGasPerBlock(header.Time))
 
@@ -103,15 +104,6 @@ func (api *TraceAPIImpl) DebankBlockRaw(ctx context.Context, blockNrOrHash rpc.B
 	consensusHeaderReader := consensuschain.NewReader(chainConfig, dbtx, api._blockReader, nil)
 	logger := log.New("trace_debankBlock")
 
-	err = protocol.InitializeBlockExecution(engine, consensusHeaderReader, block.HeaderNoCopy(), chainConfig, ibs, writer, logger, nil)
-	if err != nil {
-		return nil, err
-	}
-
-	includedTxs := make(types.Transactions, 0, block.Transactions().Len())
-	receipts := make(types.Receipts, 0, block.Transactions().Len())
-	vmConfig := vm.Config{}
-
 	getHeader := func(hash common.Hash, number uint64) (*types.Header, error) {
 		h, e := api._blockReader.Header(ctx, dbtx, hash, number)
 		if e != nil {
@@ -119,6 +111,36 @@ func (api *TraceAPIImpl) DebankBlockRaw(ctx context.Context, blockNrOrHash rpc.B
 		}
 		return h, e
 	}
+
+	blockNum := header.Number.Uint64()
+	blockContext := protocol.NewEVMBlockContext(header, protocol.GetHashFn(header, getHeader), engine, accounts.NilAddress, chainConfig)
+	blockRules := blockContext.Rules(chainConfig)
+	endPhase := func() error {
+		writes, err := ibs.FinalizedWrites(blockRules)
+		if err != nil {
+			return err
+		}
+		ibs.FlushWritesToVersionMap(writes)
+		if err := ibs.WriteFlushedTo(writes, writer); err != nil {
+			return err
+		}
+		ibs.ResetIO()
+		return nil
+	}
+
+	ibs.SetTxContext(blockNum, -1)
+	err = protocol.InitializeBlockExecution(engine, consensusHeaderReader, block.HeaderNoCopy(), chainConfig, ibs, logger, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := endPhase(); err != nil {
+		return nil, fmt.Errorf("trace_debankBlock: init bn=%d, %w", blockNum, err)
+	}
+
+	includedTxs := make(types.Transactions, 0, block.Transactions().Len())
+	receipts := make(types.Receipts, 0, block.Transactions().Len())
+	vmConfig := vm.Config{}
+
 	blockFile := &dtypes.BlockFile{
 		Block:            dtracer.BuildPipelineBlock(block),
 		Events:           make([]dtypes.Event, 0),
@@ -133,13 +155,16 @@ func (api *TraceAPIImpl) DebankBlockRaw(ctx context.Context, blockNrOrHash rpc.B
 	// Collect ChangeContracts from all tracers to deduplicate them
 	changeContractsMap := make(map[common.Address]struct{})
 	for i, txn := range block.Transactions() {
-		ibs.SetTxContext(header.Number.Uint64(), i)
+		ibs.SetTxContext(blockNum, i)
 		hooks, tracer := dtracer.GetCallTracer(blockFile, txn.Hash().Hex())
 		vmConfig.Tracer = hooks
 		ibs.SetHooks(hooks)
-		receipt, err := protocol.ApplyTransaction(chainConfig, protocol.GetHashFn(header, getHeader), engine, accounts.NilAddress, gp, ibs, writer, header, txn, gasUsed, vmConfig)
+		receipt, err := protocol.ApplyTransaction(chainConfig, protocol.GetHashFn(header, getHeader), engine, accounts.NilAddress, gp, ibs, header, txn, gasUsed, vmConfig)
 		if err != nil {
-			return nil, fmt.Errorf("trace_debankBlock: bn=%d, txnIdx=%d, %w", header.Number.Uint64(), i, err)
+			return nil, fmt.Errorf("trace_debankBlock: bn=%d, txnIdx=%d, %w", blockNum, i, err)
+		}
+		if err := endPhase(); err != nil {
+			return nil, fmt.Errorf("trace_debankBlock: bn=%d, txnIdx=%d, %w", blockNum, i, err)
 		}
 		for addr := range tracer.ChangeContracts {
 			changeContractsMap[addr] = struct{}{}
@@ -153,9 +178,14 @@ func (api *TraceAPIImpl) DebankBlockRaw(ctx context.Context, blockNrOrHash rpc.B
 
 	chainReader := consensuschain.NewReader(chainConfig, dbtx, api._blockReader, logger)
 
-	newBlock, _, err := protocol.FinalizeBlockExecution(engine, block.Header(), block.Transactions(), block.Uncles(), writer, chainConfig, ibs, receipts, block.Withdrawals(), chainReader, true, logger)
+	ibs.SetHooks(nil)
+	ibs.SetTxContext(blockNum, block.Transactions().Len())
+	newBlock, _, err := protocol.FinalizeBlockExecution(engine, block.Header(), block.Transactions(), block.Uncles(), chainConfig, ibs, receipts, block.Withdrawals(), chainReader, true, logger)
 	if err != nil {
 		return nil, err
+	}
+	if err := endPhase(); err != nil {
+		return nil, fmt.Errorf("trace_debankBlock: finalize bn=%d, %w", blockNum, err)
 	}
 
 	if newBlock.Root() != block.Root() {
@@ -294,7 +324,11 @@ func CreateHistoryStateReader2(ctx context.Context, tx kv.TemporalTx, txNumsRead
 		return nil, err
 	}
 	txNum := uint64(int(minTxNum) + txnIndex)
-	if minHistoryTxNum := state.StateHistoryStartTxNum(tx); txNum < minHistoryTxNum {
+	minHistoryTxNum, err := state.StateHistoryStartTxNum(tx)
+	if err != nil {
+		return nil, err
+	}
+	if txNum < minHistoryTxNum {
 		// data available only starting from minHistoryTxNum, throw error to avoid unintended
 		// consequences of using this StateReader
 		return nil, state.ErrPruned

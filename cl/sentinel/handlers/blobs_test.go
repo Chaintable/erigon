@@ -295,7 +295,7 @@ func TestBlobsByRangeHandler(t *testing.T) {
 		nil,
 		beaconCfg,
 		ethClock,
-		nil, &mock_services.ForkChoiceStorageMock{}, blobStorage, nil, nil, true,
+		nil, &mock_services.ForkChoiceStorageMock{}, blobStorage, nil, nil, true, nil,
 	)
 	c.Start()
 	req := &cltypes.BlobsByRangeRequest{
@@ -314,6 +314,7 @@ func TestBlobsByRangeHandler(t *testing.T) {
 
 	_, err = stream.Write(reqData)
 	require.NoError(t, err)
+	require.NoError(t, stream.CloseWrite())
 
 	firstByte := make([]byte, 1)
 	_, err = stream.Read(firstByte)
@@ -420,7 +421,7 @@ func TestBlobsByIdentifiersHandler(t *testing.T) {
 		nil,
 		beaconCfg,
 		ethClock,
-		nil, &mock_services.ForkChoiceStorageMock{}, blobStorage, nil, nil, true,
+		nil, &mock_services.ForkChoiceStorageMock{}, blobStorage, nil, nil, true, nil,
 	)
 	c.Start()
 	req := solid.NewStaticListSSZ[*cltypes.BlobIdentifier](40269, 40)
@@ -440,6 +441,7 @@ func TestBlobsByIdentifiersHandler(t *testing.T) {
 
 	_, err = stream.Write(reqData)
 	require.NoError(t, err)
+	require.NoError(t, stream.CloseWrite())
 
 	firstByte := make([]byte, 1)
 	_, err = stream.Read(firstByte)
